@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { 
   Github, 
   GitBranch, 
@@ -7,36 +7,88 @@ import {
   ExternalLink, 
   RefreshCw, 
   Search, 
-  Sliders, 
   Terminal, 
   ShieldCheck, 
   ArrowRight, 
   Check, 
   AlertCircle, 
-  Layers, 
   Play, 
   Settings,
   Lock,
   Globe,
-  Code2,
-  FileCode,
-  Sparkles
+  Sparkles,
+  Unlink,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 
-export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
+function ProviderIcon({ provider, className = 'w-4 h-4' }) {
+  if (provider === 'gitlab') {
+    return (
+      <svg className={className} viewBox="0 0 24 24" fill="currentColor">
+        <path fill="#FC6D26" d="M22.65 14.39L12 22.13 1.35 14.39a.84.84 0 0 1-.3-.94l1.22-3.78 2.44-7.51A.42.42 0 0 1 5.48 2h.06a.43.43 0 0 1 .41.3l2.43 7.51h7.24l2.43-7.51a.43.43 0 0 1 .41-.3h.06a.42.42 0 0 1 .41.16l2.44 7.51 1.22 3.78c.08.26 0 .58-.24.94z" />
+      </svg>
+    );
+  }
+  if (provider === 'bitbucket') {
+    return (
+      <svg className={`${className} text-blue-500`} viewBox="0 0 24 24" fill="currentColor">
+        <path d="M.778 1.213a.768.768 0 0 0-.768.892l3.262 19.81c.084.5.517.868 1.022.873H19.95a.772.772 0 0 0 .77-.646l3.27-20.036a.77.77 0 0 0-.77-.893H.778zM14.52 14.71H9.462L8.27 8.085h7.45l-1.2 6.626z" />
+      </svg>
+    );
+  }
+  return <Github className={className} />;
+}
+
+const PROVIDER_META = {
+  github: {
+    label: 'GitHub',
+    envHint: 'GITHUB_APP_SLUG, GITHUB_APP_ID, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, and GITHUB_PRIVATE_KEY (or GITHUB_PRIVATE_KEY_PATH)'
+  },
+  gitlab: {
+    label: 'GitLab',
+    envHint: 'GITLAB_CLIENT_ID and GITLAB_CLIENT_SECRET'
+  },
+  bitbucket: {
+    label: 'Bitbucket',
+    envHint: 'BITBUCKET_CLIENT_ID and BITBUCKET_CLIENT_SECRET'
+  }
+};
+
+export default function Workspaces({
+  onLaunchInspect,
+  currentRepoUrl = '',
+  currentUser = null,
+  githubNotice = null,
+  onClearGithubNotice
+}) {
+  const userKey = currentUser?.id ? `user_${currentUser.id}` : 'default';
+
   // Active Tab
-  const [activeTab, setActiveTab] = useState('git-provider'); // 'git-provider' | 'public-repo' | 'existing-image'
+  const [activeTab, setActiveTab] = useState('git-provider'); // 'git-provider' | 'public-repo'
 
-  // GitHub Connection State
-  const [isGitHubConnected, setIsGitHubConnected] = useState(true);
-  const [githubUser, setGithubUser] = useState({
-    username: 'sukhadabhalerao',
-    displayName: 'Sukhada Bhalerao',
-    avatar: 'https://avatars.githubusercontent.com/u/9919?v=4',
-    reposCount: 6
+  // Multi-provider Connections State (GitHub, GitLab, Bitbucket)
+  const [providerConnections, setProviderConnections] = useState({
+    github: null,
+    gitlab: null,
+    bitbucket: null
   });
+  const [providerConfigured, setProviderConfigured] = useState({
+    github: true,
+    gitlab: false,
+    bitbucket: false
+  });
+  const [activeProviderView, setActiveProviderView] = useState('github'); // 'github' | 'gitlab' | 'bitbucket'
+  const [repoProviderFilter, setRepoProviderFilter] = useState('all'); // 'all' | 'github' | 'gitlab' | 'bitbucket'
+  const [isLoadingConnection, setIsLoadingConnection] = useState(true);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState(githubNotice || null);
+  const [credentialsMenuOpen, setCredentialsMenuOpen] = useState(false);
+  const [credentialDetailProvider, setCredentialDetailProvider] = useState(null);
 
-  // Permission Scope: 'all' | 'select'
+  // Permission Scope synced from GitHub App ('all' | 'select')
   const [permissionScope, setPermissionScope] = useState('all');
 
   // Search filter
@@ -47,101 +99,190 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
 
   // Configuration Form State for Selected Repository
   const [branch, setBranch] = useState('main');
-  const [rootDir, setRootDir] = useState('server');
+  const [rootDir, setRootDir] = useState('/');
   const [buildCommand, setBuildCommand] = useState('npm install');
   const [startCommand, setStartCommand] = useState('npm start');
   const [autoPrEnabled, setAutoPrEnabled] = useState(true);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Initial repositories catalog
-  const [repositories, setRepositories] = useState([
-    {
-      id: 'repo-1',
-      name: 'legacy-auth-service',
-      fullName: 'acube-ai/legacy-auth-service',
-      url: 'https://github.com/acube-ai/legacy-auth-service',
-      description: 'Legacy Express & Postgres monolithic auth service with high cyclomatic complexity and embedded SQL.',
-      isPrivate: false,
-      language: 'JavaScript',
-      defaultBranch: 'main',
-      branches: ['main', 'staging', 'dev', 'refactor-auth-v2'],
-      rootDir: 'routes',
-      buildCommand: 'npm install',
-      startCommand: 'npm start',
-      isConnected: true,
-      lastInspected: 'Today, 04:30 AM',
-      debtScore: 42,
-      debtHours: 36.5,
-      grantedInScope: true
-    },
-    {
-      id: 'repo-2',
-      name: 'payment-gateway-service',
-      fullName: 'sukhadabhalerao/payment-gateway-service',
-      url: 'https://github.com/sukhadabhalerao/payment-gateway-service',
-      description: 'Distributed payment orchestration service handling Stripe & Razorpay webhooks with idempotency.',
-      isPrivate: true,
-      language: 'TypeScript',
-      defaultBranch: 'main',
-      branches: ['main', 'production', 'v1.4-hotfix'],
-      rootDir: 'src',
-      buildCommand: 'npm run build',
-      startCommand: 'node dist/index.js',
-      isConnected: false,
-      lastInspected: 'Not yet inspected',
-      debtScore: null,
-      debtHours: null,
-      grantedInScope: true
-    },
-    {
-      id: 'repo-3',
-      name: 'ai-code-indexer-pipeline',
-      fullName: 'acube-ai/ai-code-indexer-pipeline',
-      url: 'https://github.com/acube-ai/ai-code-indexer-pipeline',
-      description: 'Tree-sitter AST parser worker generating vector embeddings for AST semantic dependency graphs.',
-      isPrivate: false,
-      language: 'Python',
-      defaultBranch: 'master',
-      branches: ['master', 'feature/ast-graph'],
-      rootDir: 'app',
-      buildCommand: 'pip install -r requirements.txt',
-      startCommand: 'uvicorn main:app --host 0.0.0.0',
-      isConnected: false,
-      lastInspected: 'Not yet inspected',
-      debtScore: null,
-      debtHours: null,
-      grantedInScope: false
-    },
-    {
-      id: 'repo-4',
-      name: 'react-portfolio-dashboard',
-      fullName: 'sukhadabhalerao/react-portfolio-dashboard',
-      url: 'https://github.com/sukhadabhalerao/react-portfolio-dashboard',
-      description: 'Developer portfolio web application built with React, Vite, and Tailwind CSS.',
-      isPrivate: false,
-      language: 'JavaScript',
-      defaultBranch: 'main',
-      branches: ['main', 'preview'],
-      rootDir: '/',
-      buildCommand: 'npm run build',
-      startCommand: 'npm run preview',
-      isConnected: true,
-      lastInspected: 'Yesterday',
-      debtScore: 88,
-      debtHours: 4.2,
-      grantedInScope: true
+  // Connected repositories catalog (persisted in SQLite across all connected providers)
+  const [repositories, setRepositories] = useState([]);
+
+  const githubConnection = providerConnections.github;
+  const isGitHubConnected = Boolean(githubConnection);
+  const connectedProviderKeys = ['github', 'gitlab', 'bitbucket'].filter((p) => Boolean(providerConnections[p]));
+  const hasAnyConnection = connectedProviderKeys.length > 0;
+  const activeConnection = providerConnections[activeProviderView] || null;
+
+  useEffect(() => {
+    if (githubNotice) {
+      setStatusFeedback(githubNotice);
     }
-  ]);
+  }, [githubNotice]);
 
-  // Filter repositories based on search and scope
+  const lastSyncRef = useRef(0);
+
+  const loadProviderConnections = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setIsLoadingConnection(true);
+    try {
+      const res = await fetch(`/api/providers/connections?userKey=${encodeURIComponent(userKey)}`);
+      if (!res.ok) throw new Error('Failed to load Git provider connections.');
+      const data = await res.json();
+      if (data.configured) {
+        setProviderConfigured(data.configured);
+      }
+      const nextConns = {
+        github: data.connections?.github || null,
+        gitlab: data.connections?.gitlab || null,
+        bitbucket: data.connections?.bitbucket || null
+      };
+      setProviderConnections(nextConns);
+      setRepositories(Array.isArray(data.repositories) ? data.repositories : []);
+
+      if (nextConns.github) {
+        setPermissionScope(nextConns.github.repositorySelection === 'selected' ? 'select' : 'all');
+      } else {
+        setPermissionScope('all');
+      }
+
+      // Auto-select first connected provider tab if current one isn't connected
+      setActiveProviderView((prev) => {
+        if (nextConns[prev]) return prev;
+        const first = ['github', 'gitlab', 'bitbucket'].find((p) => Boolean(nextConns[p]));
+        return first || 'github';
+      });
+
+      lastSyncRef.current = Date.now();
+    } catch (err) {
+      console.error('[Workspaces Providers Load Error]', err);
+    } finally {
+      if (!silent) setIsLoadingConnection(false);
+    }
+  }, [userKey]);
+
+  useEffect(() => {
+    loadProviderConnections();
+  }, [loadProviderConnections]);
+
+  // Auto-sync live repository permissions when returning from GitHub/GitLab/Bitbucket settings
+  useEffect(() => {
+    if (!hasAnyConnection) return;
+
+    const handleReturnToTab = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastSyncRef.current < 1500) return;
+      loadProviderConnections({ silent: true });
+    };
+
+    window.addEventListener('focus', handleReturnToTab);
+    document.addEventListener('visibilitychange', handleReturnToTab);
+    return () => {
+      window.removeEventListener('focus', handleReturnToTab);
+      document.removeEventListener('visibilitychange', handleReturnToTab);
+    };
+  }, [hasAnyConnection, loadProviderConnections]);
+
+  // Group repositories by owner/workspace for a given provider (Render Accounts & Orgs panel)
+  const getOwnerBreakdown = (provider) => {
+    const counts = new Map();
+    const conn = providerConnections[provider];
+    const providerRepos = repositories.filter((r) => (r.provider || 'github') === provider);
+    for (const repo of providerRepos) {
+      const owner = repo.owner || conn?.accountLogin || PROVIDER_META[provider].label;
+      counts.set(owner, (counts.get(owner) || 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([owner, count]) => ({ owner, count }));
+  };
+
+  // Initiate OAuth / App installation for GitHub, GitLab, or Bitbucket
+  const handleConnectProvider = async (provider) => {
+    setStatusFeedback(null);
+    if (onClearGithubNotice) onClearGithubNotice();
+    try {
+      const res = await fetch('/api/providers/status');
+      const data = await res.json().catch(() => ({}));
+      const isReady = Boolean(data?.[provider]?.configured);
+      if (!res.ok || !isReady) {
+        setProviderConfigured((prev) => ({ ...prev, [provider]: false }));
+        setStatusFeedback({
+          type: 'error',
+          message: `${PROVIDER_META[provider].label} is not configured yet. Add ${PROVIDER_META[provider].envHint} in server/.env, then restart the backend.`
+        });
+        return;
+      }
+      window.location.href = `/api/${provider}/connect?userKey=${encodeURIComponent(userKey)}`;
+    } catch {
+      setStatusFeedback({
+        type: 'error',
+        message: 'Cannot reach the backend server. Please ensure the backend server is running.'
+      });
+    }
+  };
+
+  // Sync latest repositories & permission scope for a provider
+  const handleSyncProvider = async (provider = activeProviderView) => {
+    setIsSyncing(true);
+    setStatusFeedback(null);
+    if (onClearGithubNotice) onClearGithubNotice();
+    try {
+      const res = await fetch(`/api/providers/${provider}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userKey })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        await loadProviderConnections({ silent: true });
+        throw new Error(data.error || `Failed to sync repositories from ${PROVIDER_META[provider].label}.`);
+      }
+      await loadProviderConnections({ silent: true });
+      setStatusFeedback({
+        type: 'success',
+        message: `Synced ${data.connection?.repos?.length || 0} repositories from ${PROVIDER_META[provider].label}.`
+      });
+    } catch (err) {
+      setStatusFeedback({ type: 'error', message: err.message });
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Disconnect provider credential (also deletes its repositories from DB)
+  const handleDisconnectProvider = async (provider) => {
+    setStatusFeedback(null);
+    if (onClearGithubNotice) onClearGithubNotice();
+    try {
+      const res = await fetch(`/api/providers/${provider}/disconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userKey })
+      });
+      if (!res.ok) throw new Error(`Failed to disconnect ${PROVIDER_META[provider].label} credential.`);
+      setCredentialDetailProvider(null);
+      setCredentialsMenuOpen(false);
+      await loadProviderConnections({ silent: true });
+      setStatusFeedback({
+        type: 'success',
+        message: `${PROVIDER_META[provider].label} credential disconnected and removed from workspace database.`
+      });
+    } catch (err) {
+      setStatusFeedback({ type: 'error', message: err.message });
+    }
+  };
+
+  // Filter repositories based on search, provider filter, and scope
   const filteredRepos = repositories.filter((repo) => {
-    const matchesSearch = 
+    const repoProvider = repo.provider || 'github';
+    if (repoProviderFilter !== 'all' && repoProvider !== repoProviderFilter) {
+      return false;
+    }
+    const matchesSearch =
       repo.fullName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      repo.language.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      repo.description.toLowerCase().includes(searchQuery.toLowerCase());
+      (repo.language || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (repo.description || '').toLowerCase().includes(searchQuery.toLowerCase());
 
-    if (permissionScope === 'select') {
-      return matchesSearch && repo.grantedInScope;
+    if (repoProvider === 'github' && permissionScope === 'select') {
+      return matchesSearch && repo.grantedInScope !== false;
     }
     return matchesSearch;
   });
@@ -149,10 +290,11 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
   // Select repo to open configuration modal
   const handleSelectRepo = (repo) => {
     setSelectedRepo(repo);
-    setBranch(repo.defaultBranch || 'main');
-    setRootDir(repo.rootDir || 'server');
+    setBranch(repo.selectedBranch || repo.defaultBranch || 'main');
+    setRootDir(repo.rootDir || '/');
     setBuildCommand(repo.buildCommand || 'npm install');
     setStartCommand(repo.startCommand || 'npm start');
+    setAutoPrEnabled(repo.autoPrEnabled !== false);
     setSaveSuccess(false);
   };
 
@@ -163,73 +305,106 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
     );
   };
 
-  // Save configuration
-  const handleSaveConfig = () => {
-    if (!selectedRepo) return;
-    setRepositories((prev) =>
-      prev.map((r) =>
-        r.id === selectedRepo.id
-          ? {
-              ...r,
-              isConnected: true,
-              defaultBranch: branch,
-              rootDir,
-              buildCommand,
-              startCommand
-            }
-          : r
-      )
-    );
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 2500);
+  // Save configuration persistently to database
+  const handleSaveConfig = async () => {
+    if (!selectedRepo) return null;
+    setIsSavingConfig(true);
+    try {
+      const provider = selectedRepo.provider || 'github';
+      const res = await fetch(
+        `/api/repositories/${encodeURIComponent(provider)}/${encodeURIComponent(selectedRepo.id)}/config`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userKey,
+            selectedBranch: branch,
+            rootDir,
+            buildCommand,
+            startCommand,
+            autoPrEnabled
+          })
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save repository configuration.');
+      }
+      const savedRepo = data.repository;
+      setRepositories((prev) =>
+        prev.map((r) =>
+          r.id === selectedRepo.id && (r.provider || 'github') === provider
+            ? { ...r, ...savedRepo }
+            : r
+        )
+      );
+      setSelectedRepo((prev) => (prev ? { ...prev, ...savedRepo } : prev));
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 2500);
+      return savedRepo;
+    } catch (err) {
+      setStatusFeedback({ type: 'error', message: err.message });
+      return null;
+    } finally {
+      setIsSavingConfig(false);
+    }
   };
 
-  // Launch Inspection in Dashboard
-  const handleTriggerInspection = () => {
+  // Launch Inspection in Dashboard (saves config first)
+  const handleTriggerInspection = async () => {
     if (!selectedRepo) return;
-    handleSaveConfig();
+    await handleSaveConfig();
     if (onLaunchInspect) {
       onLaunchInspect(selectedRepo.url, branch);
     }
   };
 
   return (
-    <div className="flex-1 bg-[#090D16] text-slate-100 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+    <div className="flex-1 bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] p-4 sm:p-6 lg:p-8 overflow-y-auto transition-colors duration-200">
       <div className="max-w-7xl mx-auto space-y-6">
         
         {/* Page Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-[#1E293B] pb-6">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-[#d0d7de] dark:border-[#30363d] pb-6">
           <div>
-            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-violet-500/10 text-violet-400 border border-violet-500/20 mb-2">
+            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40 mb-2">
               <FolderGit2 className="w-3.5 h-3.5" />
               <span>Git Workspace Hub</span>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight font-sans">
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#24292f] dark:text-white tracking-tight font-sans">
               Workspaces & Repositories
             </h1>
           </div>
 
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0F172A] border border-[#1E293B] text-xs font-mono text-slate-300">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-              <span>GitHub App: <strong className="text-emerald-400">Active</strong></span>
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-slate-300">
+              <span className={`w-2 h-2 rounded-full ${hasAnyConnection ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
+              <span>
+                Git Providers:{' '}
+                <strong className={hasAnyConnection ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                  {isLoadingConnection
+                    ? 'Checking...'
+                    : hasAnyConnection
+                    ? `${connectedProviderKeys.length} Active`
+                    : 'Not Connected'}
+                </strong>
+              </span>
             </div>
           </div>
         </div>
 
         {/* Render-Style Provider Tabs */}
-        <div className="flex items-center gap-2 border-b border-[#1E293B] pb-1 text-xs font-mono">
+        <div className="flex items-center gap-2 border-b border-[#d0d7de] dark:border-[#30363d] pb-1 text-xs font-mono">
           <button
             onClick={() => setActiveTab('git-provider')}
             className={`px-4 py-2.5 rounded-t-xl font-semibold transition-all relative ${
               activeTab === 'git-provider'
-                ? 'text-violet-400 bg-[#0F172A] border-t border-x border-[#1E293B]'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/40'
+                ? 'text-blue-600 dark:text-blue-400 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-x border-[#d0d7de] dark:border-[#30363d]'
+                : 'text-[#57606a] dark:text-slate-400 hover:text-slate-200 hover:bg-slate-900/40'
             }`}
           >
             Git Provider
             {activeTab === 'git-provider' && (
-              <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-violet-500"></span>
+              <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-blue-600"></span>
             )}
           </button>
 
@@ -237,199 +412,415 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
             onClick={() => setActiveTab('public-repo')}
             className={`px-4 py-2.5 rounded-t-xl font-semibold transition-all relative ${
               activeTab === 'public-repo'
-                ? 'text-violet-400 bg-[#0F172A] border-t border-x border-[#1E293B]'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/40'
+                ? 'text-blue-600 dark:text-blue-400 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-x border-[#d0d7de] dark:border-[#30363d]'
+                : 'text-[#57606a] dark:text-slate-400 hover:text-slate-200 hover:bg-slate-900/40'
             }`}
           >
             Public Git Repository
             {activeTab === 'public-repo' && (
-              <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-violet-500"></span>
+              <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-blue-600"></span>
             )}
           </button>
 
-          <button
-            onClick={() => setActiveTab('existing-image')}
-            className={`px-4 py-2.5 rounded-t-xl font-semibold transition-all relative text-slate-500 cursor-not-allowed`}
-            title="Container inspection coming soon"
-          >
-            Existing Image
-          </button>
         </div>
 
         {/* Tab 1: Render-Style Git Provider Section */}
         {activeTab === 'git-provider' && (
           <div className="space-y-6">
             
-            {/* Git Provider Connection Box (Render Exact Reference) */}
-            <div className="p-6 rounded-2xl bg-[#0F172A] border border-[#1E293B] shadow-xl shadow-black/50">
-              <div className="text-center max-w-xl mx-auto mb-6">
-                <h2 className="text-lg font-bold text-white font-sans">
-                  Connect Git provider
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-400 mt-1 font-sans">
-                  Connect your Git provider to inspect and refactor from your existing repositories.
-                </p>
-              </div>
-
-              {/* Provider Buttons */}
-              <div className="flex flex-wrap items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setIsGitHubConnected(!isGitHubConnected)}
-                  className={`px-5 py-3 rounded-xl border flex items-center gap-2.5 text-xs font-semibold font-sans transition-all ${
-                    isGitHubConnected
-                      ? 'bg-slate-900 border-violet-500/50 text-white shadow-lg shadow-violet-950/40 ring-1 ring-violet-500/30'
-                      : 'bg-[#090D16] border-slate-700 hover:border-slate-500 text-slate-200'
-                  }`}
-                >
-                  <Github className="w-4 h-4 text-white" />
-                  <span>GitHub</span>
-                  {isGitHubConnected && (
-                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
-                      Connected
-                    </span>
+            {/* GitHub Connection Feedback Banner */}
+            {statusFeedback && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                  statusFeedback.type === 'error'
+                    ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                    : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {statusFeedback.type === 'error' ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
                   )}
-                </button>
-
+                  <span>{statusFeedback.message}</span>
+                </div>
                 <button
                   type="button"
-                  disabled
-                  className="px-5 py-3 rounded-xl border border-slate-800 bg-[#090D16]/50 text-slate-500 text-xs font-semibold font-sans flex items-center gap-2.5 cursor-not-allowed opacity-60"
-                  title="GitLab integration coming in v1.1"
+                  onClick={() => {
+                    setStatusFeedback(null);
+                    if (onClearGithubNotice) onClearGithubNotice();
+                  }}
+                  className="text-xs opacity-70 hover:opacity-100 font-mono"
                 >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
-                    <path fill="#FC6D26" d="M22.65 14.39L12 22.13 1.35 14.39a.84.84 0 0 1-.3-.94l1.22-3.78 2.44-7.51A.42.42 0 0 1 5.48 2h.06a.43.43 0 0 1 .41.3l2.43 7.51h7.24l2.43-7.51a.43.43 0 0 1 .41-.3h.06a.42.42 0 0 1 .41.16l2.44 7.51 1.22 3.78c.08.26 0 .58-.24.94z"/>
-                  </svg>
-                  <span>GitLab</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled
-                  className="px-5 py-3 rounded-xl border border-slate-800 bg-[#090D16]/50 text-slate-500 text-xs font-semibold font-sans flex items-center gap-2.5 cursor-not-allowed opacity-60"
-                  title="Bitbucket integration coming in v1.1"
-                >
-                  <svg className="w-4 h-4 text-blue-500" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M.778 1.213a.768.768 0 0 0-.768.892l3.262 19.81c.084.5.517.868 1.022.873H19.95a.772.772 0 0 0 .77-.646l3.27-20.036a.77.77 0 0 0-.77-.893H.778zM14.52 14.71H9.462L8.27 8.085h7.45l-1.2 6.626z"/>
-                  </svg>
-                  <span>Bitbucket</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled
-                  className="px-5 py-3 rounded-xl border border-slate-800 bg-[#090D16]/50 text-slate-500 text-xs font-semibold font-sans flex items-center gap-2.5 cursor-not-allowed opacity-60"
-                >
-                  <FolderGit2 className="w-4 h-4 text-slate-400" />
-                  <span>Cursor Origin</span>
+                  Dismiss
                 </button>
               </div>
+            )}
 
-              {/* Connected GitHub Status & Permissions Scope Selector */}
-              {isGitHubConnected && (
-                <div className="mt-6 pt-6 border-t border-[#1E293B] space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#090D16] p-4 rounded-xl border border-slate-800">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-full bg-violet-600/20 border border-violet-500/40 flex items-center justify-center text-white font-bold text-sm">
-                        {githubUser.displayName[0]}
-                      </div>
-                      <div>
-                        <div className="text-xs sm:text-sm font-semibold text-white flex items-center gap-1.5">
-                          <span>{githubUser.displayName}</span>
-                          <span className="text-slate-400 font-mono text-xs">(@{githubUser.username})</span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 font-mono flex items-center gap-1.5 mt-0.5">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>Authorized via AI Inspector GitHub App</span>
-                        </div>
-                      </div>
+            {/* Git Provider Connection Box (Render Exact Reference) */}
+            <div className="p-6 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] shadow-sm dark:shadow-xl dark:shadow-black/50">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+                <div>
+                  <h2 className="text-lg font-bold text-[#24292f] dark:text-white font-sans">
+                    Connect Git provider
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#57606a] dark:text-slate-400 mt-1 font-sans">
+                    Connect GitHub, GitLab, or Bitbucket to authorize and inspect repositories directly from your workspace.
+                  </p>
+                </div>
+
+                {/* Render-style Credentials Dropdown Trigger */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCredentialsMenuOpen(!credentialsMenuOpen);
+                      setCredentialDetailProvider(null);
+                    }}
+                    className="px-3.5 py-2 rounded-xl border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-mono font-semibold text-[#24292f] dark:text-slate-200 flex items-center gap-2 transition-colors"
+                  >
+                    <div className="flex items-center -space-x-1">
+                      <ProviderIcon provider="github" className="w-3.5 h-3.5" />
+                      <ProviderIcon provider="gitlab" className="w-3.5 h-3.5" />
+                      <ProviderIcon provider="bitbucket" className="w-3.5 h-3.5" />
                     </div>
+                    <span>Credentials ({connectedProviderKeys.length})</span>
+                    <ChevronDown className="w-3.5 h-3.5 text-[#57606a] dark:text-slate-400" />
+                  </button>
 
-                    <a
-                      href="https://github.com/settings/installations"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-mono text-violet-400 hover:text-violet-300"
+                  {credentialsMenuOpen && (
+                    <div className="absolute right-0 mt-2 w-80 rounded-xl bg-white dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] shadow-xl z-30 p-3 space-y-2.5">
+                      {credentialDetailProvider && providerConnections[credentialDetailProvider] ? (
+                        /* Drill-down view matching Render's Accounts & Orgs subpanel */
+                        <div className="space-y-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setCredentialDetailProvider(null)}
+                            className="flex items-center gap-1.5 text-xs font-semibold text-[#24292f] dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 px-1 py-1"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Back</span>
+                          </button>
+
+                          <div className="pt-2 border-t border-[#d0d7de] dark:border-[#30363d] space-y-1.5 px-1">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-[#57606a] dark:text-slate-400">
+                              Accounts &amp; Orgs
+                            </div>
+                            {getOwnerBreakdown(credentialDetailProvider).length > 0 ? (
+                              getOwnerBreakdown(credentialDetailProvider).map((item) => (
+                                <div key={item.owner} className="flex items-center justify-between text-xs font-mono text-[#24292f] dark:text-slate-200 py-0.5">
+                                  <span className="flex items-center gap-1.5 truncate">
+                                    <ProviderIcon provider={credentialDetailProvider} className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{item.owner}</span>
+                                  </span>
+                                  <span className="text-[#57606a] dark:text-slate-400 shrink-0">{item.count} repos</span>
+                                </div>
+                              ))
+                            ) : (
+                              <div className="flex items-center justify-between text-xs font-mono text-[#24292f] dark:text-slate-200 py-0.5">
+                                <span className="flex items-center gap-1.5">
+                                  <ProviderIcon provider={credentialDetailProvider} className="w-3.5 h-3.5" />
+                                  <span>{providerConnections[credentialDetailProvider].accountLogin}</span>
+                                </span>
+                                <span className="text-[#57606a] dark:text-slate-400">0 repos</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="pt-2 border-t border-[#d0d7de] dark:border-[#30363d] flex flex-col gap-1">
+                            <a
+                              href={
+                                providerConnections[credentialDetailProvider].htmlUrl ||
+                                `https://github.com/settings/installations/${providerConnections[credentialDetailProvider].installationId}`
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full px-2 py-1.5 rounded-lg hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs text-blue-600 dark:text-blue-400 flex items-center gap-2"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Configure in {PROVIDER_META[credentialDetailProvider].label}</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnectProvider(credentialDetailProvider)}
+                              className="w-full px-2 py-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs text-rose-600 dark:text-rose-400 flex items-center gap-2 text-left"
+                            >
+                              <Unlink className="w-3.5 h-3.5" />
+                              <span>Disconnect credential</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        /* Top-level Credentials List */
+                        <>
+                          <div className="text-[10px] font-mono uppercase tracking-wider text-[#57606a] dark:text-slate-400 px-1">
+                            Connected Deployment Credentials
+                          </div>
+
+                          {connectedProviderKeys.length > 0 ? (
+                            <div className="space-y-1">
+                              {connectedProviderKeys.map((prov) => {
+                                const conn = providerConnections[prov];
+                                const repoCount = repositories.filter((r) => (r.provider || 'github') === prov).length;
+                                return (
+                                  <button
+                                    key={prov}
+                                    type="button"
+                                    onClick={() => setCredentialDetailProvider(prov)}
+                                    className="w-full p-2 rounded-lg bg-[#f6f8fa] dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] border border-[#d0d7de] dark:border-[#30363d] flex items-center justify-between text-xs transition-colors"
+                                  >
+                                    <span className="flex items-center gap-2 font-semibold text-[#24292f] dark:text-white truncate">
+                                      <ProviderIcon provider={prov} className="w-3.5 h-3.5 shrink-0" />
+                                      <span className="truncate">{conn.accountLogin}</span>
+                                    </span>
+                                    <span className="flex items-center gap-1.5 text-[11px] font-mono text-[#57606a] dark:text-slate-400 shrink-0">
+                                      <span>{repoCount} repos</span>
+                                      <ChevronRight className="w-3.5 h-3.5" />
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="text-xs text-[#57606a] dark:text-slate-400 px-1 py-1">
+                              No Git credentials connected yet.
+                            </div>
+                          )}
+
+                          {['github', 'gitlab', 'bitbucket'].some((p) => !providerConnections[p]) && (
+                            <div className="pt-2 border-t border-[#d0d7de] dark:border-[#30363d] flex flex-col gap-1">
+                              {['github', 'gitlab', 'bitbucket']
+                                .filter((p) => !providerConnections[p])
+                                .map((prov) => (
+                                  <button
+                                    key={prov}
+                                    type="button"
+                                    onClick={() => {
+                                      setCredentialsMenuOpen(false);
+                                      handleConnectProvider(prov);
+                                    }}
+                                    className="w-full px-2.5 py-2 rounded-lg hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-semibold text-[#24292f] dark:text-slate-200 flex items-center gap-2 text-left transition-colors"
+                                  >
+                                    <ProviderIcon provider={prov} className="w-3.5 h-3.5" />
+                                    <span>Connect {PROVIDER_META[prov].label}</span>
+                                  </button>
+                                ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Provider Buttons (GitHub, GitLab, Bitbucket — Cursor Origin Removed) */}
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {['github', 'gitlab', 'bitbucket'].map((prov) => {
+                  const isConn = Boolean(providerConnections[prov]);
+                  const isSelected = activeProviderView === prov;
+                  return (
+                    <button
+                      key={prov}
+                      type="button"
+                      onClick={() => {
+                        setActiveProviderView(prov);
+                        if (!isConn) {
+                          handleConnectProvider(prov);
+                        } else {
+                          setRepoProviderFilter(prov);
+                        }
+                      }}
+                      disabled={isSyncing}
+                      className={`px-5 py-3 rounded-xl border flex items-center gap-2.5 text-xs font-semibold font-sans transition-all ${
+                        isConn
+                          ? isSelected
+                            ? 'bg-[#24292f] dark:bg-slate-900 border-violet-500/60 text-white shadow-md ring-1 ring-violet-500/40'
+                            : 'bg-white dark:bg-[#0d1117] border-[#d0d7de] dark:border-slate-700 hover:border-blue-500 text-[#24292f] dark:text-slate-200'
+                          : 'bg-white dark:bg-[#0d1117] border-[#d0d7de] dark:border-slate-700 hover:border-blue-500 hover:bg-blue-50/40 dark:hover:bg-slate-800/60 text-[#24292f] dark:text-slate-200'
+                      }`}
                     >
-                      <span>Configure on GitHub</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
+                      <ProviderIcon provider={prov} className="w-4 h-4" />
+                      <span>{isConn ? PROVIDER_META[prov].label : `Connect ${PROVIDER_META[prov].label}`}</span>
+                      {isConn && (
+                        <span className="text-[10px] font-mono text-emerald-500 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
+                          Connected
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
 
-                  {/* Render-Style Permission Scope Section */}
-                  <div className="p-4 rounded-xl bg-[#090D16]/80 border border-slate-800 space-y-3">
-                    <div className="text-xs font-mono font-semibold text-slate-300 uppercase tracking-wider">
-                      Repository Selection (Permission Scope)
-                    </div>
+              {!activeConnection && !isLoadingConnection && (
+                <div className="mt-6 pt-5 border-t border-[#d0d7de] dark:border-[#30363d] text-center space-y-2">
+                  <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans">
+                    Click <strong className="text-[#24292f] dark:text-white">Connect {PROVIDER_META[activeProviderView].label}</strong> above to authorize access to your {PROVIDER_META[activeProviderView].label} repositories.
+                  </p>
+                  {!providerConfigured[activeProviderView] && (
+                    <p className="text-[11px] font-mono text-amber-600 dark:text-amber-400">
+                      Setup required: add {PROVIDER_META[activeProviderView].envHint} in server/.env.
+                    </p>
+                  )}
+                </div>
+              )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {/* Option 1: All Repositories */}
-                      <label 
-                        onClick={() => setPermissionScope('all')}
-                        className={`p-3.5 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
-                          permissionScope === 'all'
-                            ? 'bg-violet-600/10 border-violet-500/50 shadow-md ring-1 ring-violet-500/30'
-                            : 'bg-[#0F172A]/50 border-slate-800 hover:border-slate-700'
-                        }`}
-                      >
-                        <input
-                          type="radio"
-                          name="scope"
-                          checked={permissionScope === 'all'}
-                          onChange={() => setPermissionScope('all')}
-                          className="mt-0.5 text-violet-600 focus:ring-violet-500"
+              {/* Connected Active Provider Status & Controls */}
+              {activeConnection && (
+                <div className="mt-6 pt-6 border-t border-[#d0d7de] dark:border-[#30363d] space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0d1117] p-4 rounded-xl border border-[#d0d7de] dark:border-slate-800">
+                    <div className="flex items-center gap-3">
+                      {activeConnection.accountAvatarUrl ? (
+                        <img
+                          src={activeConnection.accountAvatarUrl}
+                          alt={activeConnection.accountLogin}
+                          className="w-9 h-9 rounded-full border border-blue-500/40 object-cover"
                         />
-                        <div>
-                          <div className="text-xs font-semibold text-white font-sans flex items-center gap-1.5">
-                            <span>All repositories</span>
-                            <span className="text-[10px] font-mono text-violet-400 bg-violet-500/10 px-1.5 py-0.5 rounded">
-                              Render Default
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-sans mt-0.5 leading-relaxed">
-                            Grants permission to read, inspect ASTs, and submit automated refactoring PRs across all repositories in your account.
-                          </p>
+                      ) : (
+                        <div className="w-9 h-9 rounded-full bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-[#24292f] dark:text-white font-bold text-sm">
+                          {(activeConnection.accountLogin || 'G')[0].toUpperCase()}
                         </div>
-                      </label>
-
-                      {/* Option 2: Only Select Repositories */}
-                      <label 
-                        onClick={() => setPermissionScope('select')}
-                        className={`p-3.5 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
-                          permissionScope === 'select'
-                            ? 'bg-violet-600/10 border-violet-500/50 shadow-md ring-1 ring-violet-500/30'
-                            : 'bg-[#0F172A]/50 border-slate-800 hover:border-slate-700'
-                        }`}
-                      >
-                        <input
-                          type="radio"
-                          name="scope"
-                          checked={permissionScope === 'select'}
-                          onChange={() => setPermissionScope('select')}
-                          className="mt-0.5 text-violet-600 focus:ring-violet-500"
-                        />
-                        <div>
-                          <div className="text-xs font-semibold text-white font-sans flex items-center gap-1.5">
-                            <span>Only select repositories</span>
-                            <span className="text-[10px] font-mono text-cyan-400 bg-cyan-500/10 px-1.5 py-0.5 rounded">
-                              Custom Scope
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-sans mt-0.5 leading-relaxed">
-                            You choose only the specific repository (or repositories) you want AI Inspector to access.
-                          </p>
+                      )}
+                      <div>
+                        <div className="text-xs sm:text-sm font-semibold text-[#24292f] dark:text-white flex items-center gap-1.5">
+                          <span>@{activeConnection.accountLogin}</span>
+                          <span className="text-[#57606a] dark:text-slate-400 font-mono text-xs">
+                            ({PROVIDER_META[activeProviderView].label}
+                            {activeConnection.installationId ? ` · Installation #${activeConnection.installationId}` : ''})
+                          </span>
                         </div>
-                      </label>
-                    </div>
-
-                    {/* Notice if 'select' scope is chosen */}
-                    {permissionScope === 'select' && (
-                      <div className="p-3 rounded-lg bg-cyan-950/20 border border-cyan-800/40 text-[11px] text-cyan-300 font-mono flex items-center justify-between">
-                        <span>Showing only repositories granted in custom scope ({repositories.filter(r => r.grantedInScope).length} of {repositories.length} repos)</span>
-                        <span className="text-[10px] text-slate-400">Click checkboxes below to toggle access</span>
+                        <div className="text-[11px] text-[#57606a] dark:text-slate-400 font-mono flex items-center gap-1.5 mt-0.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
+                          <span>Authorized via {PROVIDER_META[activeProviderView].label} Integration</span>
+                        </div>
                       </div>
-                    )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSyncProvider(activeProviderView)}
+                        disabled={isSyncing}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-mono text-[#24292f] dark:text-slate-200 transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+                        <span>{isSyncing ? 'Syncing...' : 'Sync Repos'}</span>
+                      </button>
+
+                      {activeConnection.htmlUrl && (
+                        <a
+                          href={activeConnection.htmlUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800/50 bg-blue-50 dark:bg-blue-950/30 text-xs font-mono text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          <span>Configure on {PROVIDER_META[activeProviderView].label}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleDisconnectProvider(activeProviderView)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/20 text-xs font-mono text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/40"
+                      >
+                        <Unlink className="w-3 h-3" />
+                        <span>Disconnect</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Render-Style Permission Scope Section (for GitHub App) */}
+                  {activeProviderView === 'github' && githubConnection && (
+                    <div className="p-4 rounded-xl bg-white dark:bg-[#0d1117]/80 border border-[#d0d7de] dark:border-slate-800 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="text-xs font-mono font-semibold text-[#24292f] dark:text-slate-300 uppercase tracking-wider">
+                          Repository Selection (Permission Scope)
+                        </div>
+                        <a
+                          href={githubConnection.htmlUrl || `https://github.com/settings/installations/${githubConnection.installationId}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-mono text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          <span>Modify repository access on GitHub</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Option 1: All Repositories */}
+                        <label 
+                          onClick={() => setPermissionScope('all')}
+                          className={`p-3.5 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
+                            permissionScope === 'all'
+                              ? 'bg-blue-50 dark:bg-blue-600/10 border-blue-400 dark:border-violet-500/50 shadow-sm ring-1 ring-blue-400/30 dark:ring-violet-500/30'
+                              : 'bg-[#f6f8fa] dark:bg-[#161b22]/50 border-[#d0d7de] dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="scope"
+                            checked={permissionScope === 'all'}
+                            onChange={() => setPermissionScope('all')}
+                            className="mt-0.5 text-violet-600 focus:ring-violet-500"
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-[#24292f] dark:text-white font-sans flex items-center gap-1.5">
+                              <span>All repositories</span>
+                              {githubConnection.repositorySelection === 'all' && (
+                                <span className="text-[10px] font-mono text-blue-600 dark:text-blue-400 bg-blue-600/10 px-1.5 py-0.5 rounded">
+                                  Active on GitHub
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#57606a] dark:text-slate-400 font-sans mt-0.5 leading-relaxed">
+                              Grants permission to read, inspect ASTs, and analyze debt across all current and future repositories in your account.
+                            </p>
+                          </div>
+                        </label>
+
+                        {/* Option 2: Only Select Repositories */}
+                        <label 
+                          onClick={() => setPermissionScope('select')}
+                          className={`p-3.5 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
+                            permissionScope === 'select'
+                              ? 'bg-blue-50 dark:bg-blue-600/10 border-blue-400 dark:border-violet-500/50 shadow-sm ring-1 ring-blue-400/30 dark:ring-violet-500/30'
+                              : 'bg-[#f6f8fa] dark:bg-[#161b22]/50 border-[#d0d7de] dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="scope"
+                            checked={permissionScope === 'select'}
+                            onChange={() => setPermissionScope('select')}
+                            className="mt-0.5 text-violet-600 focus:ring-violet-500"
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-[#24292f] dark:text-white font-sans flex items-center gap-1.5">
+                              <span>Only select repositories</span>
+                              {githubConnection.repositorySelection === 'selected' && (
+                                <span className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400 bg-cyan-500/10 px-1.5 py-0.5 rounded">
+                                  Active on GitHub
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#57606a] dark:text-slate-400 font-sans mt-0.5 leading-relaxed">
+                              Access is scoped only to the specific repositories selected in your GitHub App installation settings.
+                            </p>
+                          </div>
+                        </label>
+                      </div>
+
+                      {permissionScope === 'select' && (
+                        <div className="p-3 rounded-lg bg-cyan-50 dark:bg-cyan-950/20 border border-cyan-200 dark:border-cyan-800/40 text-[11px] text-cyan-800 dark:text-cyan-300 font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <span>Showing {repositories.filter((r) => (r.provider || 'github') === 'github' && r.grantedInScope !== false).length} authorized GitHub repositories</span>
+                          <span className="text-[10px] text-[#57606a] dark:text-slate-400">Revoked repositories are automatically removed when synced</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -437,13 +828,36 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
             {/* Repositories Search and List */}
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <h3 className="text-base font-bold text-white font-sans">
-                    Available GitHub Repositories
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
+                    {repoProviderFilter === 'gitlab'
+                      ? 'Available GitLab Repositories'
+                      : repoProviderFilter === 'bitbucket'
+                      ? 'Available Bitbucket Repositories'
+                      : 'Available GitHub Repositories'}
                   </h3>
-                  <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                  <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-[#eaeef2] dark:bg-slate-800 text-[#24292f] dark:text-slate-300 border border-[#d0d7de] dark:border-slate-700">
                     {filteredRepos.length} Repos
                   </span>
+
+                  {connectedProviderKeys.length > 1 && (
+                    <div className="flex items-center gap-1 ml-2 text-[11px] font-mono">
+                      {['all', ...connectedProviderKeys].map((filterKey) => (
+                        <button
+                          key={filterKey}
+                          type="button"
+                          onClick={() => setRepoProviderFilter(filterKey)}
+                          className={`px-2 py-0.5 rounded-md border transition-colors ${
+                            repoProviderFilter === filterKey
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white dark:bg-[#161b22] text-[#57606a] dark:text-slate-400 border-[#d0d7de] dark:border-[#30363d]'
+                          }`}
+                        >
+                          {filterKey === 'all' ? 'All' : PROVIDER_META[filterKey].label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Search Bar */}
@@ -454,48 +868,61 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search repositories..."
-                    className="w-full pl-8 pr-4 py-2 rounded-xl bg-[#0F172A] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                    className="w-full pl-8 pr-4 py-2 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
                   />
                 </div>
               </div>
 
               {/* Repository Cards Grid */}
+              {filteredRepos.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-dashed border-[#d0d7de] dark:border-[#30363d] text-center space-y-2">
+                  <FolderGit2 className="w-6 h-6 mx-auto text-[#57606a] dark:text-slate-400" />
+                  <p className="text-sm font-semibold text-[#24292f] dark:text-white font-sans">
+                    No connected repositories yet
+                  </p>
+                  <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans max-w-md mx-auto">
+                    Repositories connected from GitHub, GitLab, or Bitbucket will appear here.
+                  </p>
+                </div>
+              ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredRepos.map((repo) => {
                   const isCurrentActive = currentRepoUrl && currentRepoUrl.includes(repo.name);
+                  const repoProvider = repo.provider || 'github';
+                  const activeBranch = repo.selectedBranch || repo.defaultBranch || 'main';
 
                   return (
                     <div
-                      key={repo.id}
-                      className={`p-5 rounded-2xl bg-[#0F172A] border transition-all flex flex-col justify-between group ${
+                      key={`${repoProvider}-${repo.id}`}
+                      className={`p-5 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border transition-all flex flex-col justify-between group ${
                         isCurrentActive
                           ? 'border-violet-500/60 shadow-lg shadow-violet-950/30'
-                          : 'border-[#1E293B] hover:border-slate-700'
+                          : 'border-[#d0d7de] dark:border-[#30363d] hover:border-slate-700'
                       }`}
                     >
                       <div className="space-y-3">
                         {/* Repo Title Row */}
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Github className="w-4 h-4 text-slate-300" />
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ProviderIcon provider={repoProvider} className="w-4 h-4 shrink-0 text-[#24292f] dark:text-slate-300" />
                             <a
                               href={repo.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-sm font-bold text-white font-mono hover:text-violet-400 transition-colors flex items-center gap-1.5"
+                              className="text-sm font-bold text-[#24292f] dark:text-white font-mono hover:text-blue-600 dark:hover:text-blue-400 transition-colors flex items-center gap-1.5 truncate"
                             >
-                              <span>{repo.fullName}</span>
-                              <ExternalLink className="w-3 h-3 text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity" />
+                              <span className="truncate">{repo.fullName}</span>
+                              <ExternalLink className="w-3 h-3 text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
                             </a>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 shrink-0">
                             {repo.isPrivate ? (
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 flex items-center gap-1">
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 flex items-center gap-1">
                                 <Lock className="w-2.5 h-2.5" /> Private
                               </span>
                             ) : (
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
                                 <Globe className="w-2.5 h-2.5" /> Public
                               </span>
                             )}
@@ -503,24 +930,30 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                         </div>
 
                         {/* Description */}
-                        <p className="text-xs text-slate-400 font-sans line-clamp-2 leading-relaxed">
+                        <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans line-clamp-2 leading-relaxed">
                           {repo.description}
                         </p>
 
                         {/* Badges / Tech Specs */}
-                        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono text-slate-400">
-                          <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono text-[#57606a] dark:text-slate-400">
+                          <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-[#d0d7de] dark:border-slate-800 text-[#24292f] dark:text-slate-300">
                             <span className="w-1.5 h-1.5 rounded-full bg-violet-400"></span>
                             {repo.language}
                           </span>
 
-                          <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
-                            <GitBranch className="w-3 h-3 text-cyan-400" />
-                            {repo.defaultBranch}
+                          <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-[#d0d7de] dark:border-slate-800 text-[#24292f] dark:text-slate-300">
+                            <GitBranch className="w-3 h-3 text-cyan-500 dark:text-cyan-400" />
+                            {activeBranch}
                           </span>
 
-                          {repo.debtScore !== null && (
-                            <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                          {repo.rootDir && repo.rootDir !== '/' && (
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-[#d0d7de] dark:border-slate-800 text-[#57606a] dark:text-slate-400">
+                              /{repo.rootDir.replace(/^\/+/, '')}
+                            </span>
+                          )}
+
+                          {typeof repo.debtScore === 'number' && (
+                            <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
                               Debt: {repo.debtHours}h ({repo.debtScore}/100)
                             </span>
                           )}
@@ -528,9 +961,9 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                       </div>
 
                       {/* Card Actions */}
-                      <div className="mt-5 pt-3 border-t border-slate-800/80 flex items-center justify-between">
-                        {permissionScope === 'select' && (
-                          <label className="flex items-center gap-1.5 text-xs font-mono text-slate-400 cursor-pointer">
+                      <div className="mt-5 pt-3 border-t border-[#d0d7de] dark:border-slate-800/80 flex items-center justify-between">
+                        {repoProvider === 'github' && permissionScope === 'select' && (
+                          <label className="flex items-center gap-1.5 text-xs font-mono text-[#57606a] dark:text-slate-400 cursor-pointer">
                             <input
                               type="checkbox"
                               checked={repo.grantedInScope}
@@ -545,9 +978,9 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                           <button
                             type="button"
                             onClick={() => handleSelectRepo(repo)}
-                            className="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800/60 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                            className="px-3 py-1.5 rounded-lg border border-[#d0d7de] dark:border-slate-700 bg-white dark:bg-slate-800/60 hover:bg-[#eaeef2] dark:hover:bg-slate-700 text-[#24292f] dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
                           >
-                            <Settings className="w-3 h-3 text-slate-400" />
+                            <Settings className="w-3 h-3 text-[#57606a] dark:text-slate-400" />
                             <span>{repo.isConnected ? 'Configure' : 'Connect'}</span>
                           </button>
 
@@ -555,7 +988,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                             type="button"
                             onClick={() => {
                               handleSelectRepo(repo);
-                              if (onLaunchInspect) onLaunchInspect(repo.url, repo.defaultBranch);
+                              if (onLaunchInspect) onLaunchInspect(repo.url, activeBranch);
                             }}
                             className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-violet-950/40 transition-all"
                           >
@@ -568,6 +1001,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                   );
                 })}
               </div>
+              )}
             </div>
 
           </div>
@@ -575,11 +1009,11 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
 
         {/* Tab 2: Public Git Repository URL */}
         {activeTab === 'public-repo' && (
-          <div className="p-6 rounded-2xl bg-[#0F172A] border border-[#1E293B] shadow-xl space-y-4 max-w-2xl">
-            <h2 className="text-base font-bold text-white font-sans">
+          <div className="p-6 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] shadow-xl space-y-4 max-w-2xl">
+            <h2 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
               Connect Public Git Repository
             </h2>
-            <p className="text-xs text-slate-400 font-sans">
+            <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans">
               Directly inspect any open-source GitHub, GitLab, or Bitbucket repository without installing the app.
             </p>
 
@@ -593,7 +1027,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                   type="text"
                   placeholder="https://github.com/owner/repository"
                   defaultValue="https://github.com/acube-ai/legacy-auth-service"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
                 />
               </div>
 
@@ -601,7 +1035,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                 <button
                   type="button"
                   onClick={() => onLaunchInspect && onLaunchInspect('https://github.com/acube-ai/legacy-auth-service', 'main')}
-                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-violet-900/40"
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-violet-900/40"
                 >
                   <Play className="w-3.5 h-3.5 fill-white" />
                   <span>Connect & Inspect Repository</span>
@@ -616,26 +1050,26 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
       {/* Render-Style Repository Linking & Branch Selection Modal / Drawer */}
       {selectedRepo && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
-          <div className="relative w-full max-w-xl bg-[#0F172A] border border-[#1E293B] rounded-2xl p-6 sm:p-7 shadow-2xl shadow-black/90 text-slate-100 overflow-hidden">
+          <div className="relative w-full max-w-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] rounded-2xl p-6 sm:p-7 shadow-2xl shadow-black/90 text-slate-100 overflow-hidden">
             
             {/* Header */}
-            <div className="flex items-start justify-between border-b border-[#1E293B] pb-4 mb-5">
+            <div className="flex items-start justify-between border-b border-[#d0d7de] dark:border-[#30363d] pb-4 mb-5">
               <div>
                 <div className="flex items-center gap-2">
-                  <Github className="w-4 h-4 text-white" />
-                  <h3 className="text-lg font-bold text-white font-mono">
+                  <ProviderIcon provider={selectedRepo.provider || 'github'} className="w-4 h-4 text-[#24292f] dark:text-white" />
+                  <h3 className="text-lg font-bold text-[#24292f] dark:text-white font-mono">
                     {selectedRepo.fullName}
                   </h3>
                 </div>
-                <p className="text-xs text-slate-400 font-sans mt-1">
-                  Configure branch, root directory, and execution commands (Render architecture).
+                <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans mt-1">
+                  Configure branch, root directory, and execution commands (saved to database).
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => setSelectedRepo(null)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors text-xs"
+                className="p-1.5 text-[#57606a] dark:text-slate-400 hover:text-[#24292f] dark:hover:text-white rounded-lg hover:bg-[#eaeef2] dark:hover:bg-slate-800 transition-colors text-xs"
               >
                 ✕
               </button>
@@ -643,9 +1077,9 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
 
             {/* Success Alert Banner */}
             {saveSuccess && (
-              <div className="mb-4 p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/50 text-emerald-300 text-xs font-mono flex items-center gap-2 animate-fadeIn">
-                <Check className="w-4 h-4 text-emerald-400" />
-                <span>Configuration saved to workspace registry!</span>
+              <div className="mb-4 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/50 text-emerald-700 dark:text-emerald-300 text-xs font-mono flex items-center gap-2 animate-fadeIn">
+                <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>Configuration saved to workspace database!</span>
               </div>
             )}
 
@@ -654,22 +1088,18 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
               
               {/* 1. Branch Selection */}
               <div>
-                <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+                <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                   Branch
                 </label>
                 <div className="relative">
                   <GitBranch className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <select
+                  <input
+                    type="text"
                     value={branch}
                     onChange={(e) => setBranch(e.target.value)}
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
-                  >
-                    {selectedRepo.branches.map((b) => (
-                      <option key={b} value={b} className="bg-[#090D16] text-white">
-                        {b}
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="e.g. main, master, develop"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                  />
                 </div>
                 <span className="text-[10px] text-slate-500 font-mono mt-1 block">
                   The branch to parse ASTs, evaluate debt metrics, and target automated pull requests.
@@ -678,7 +1108,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
 
               {/* 2. Root Directory */}
               <div>
-                <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+                <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                   Root Directory <span className="text-slate-500">(Optional)</span>
                 </label>
                 <div className="relative">
@@ -688,7 +1118,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                     value={rootDir}
                     onChange={(e) => setRootDir(e.target.value)}
                     placeholder="e.g. server for backend, client for frontend, or /"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
                   />
                 </div>
                 <span className="text-[10px] text-slate-500 font-mono mt-1 block">
@@ -699,7 +1129,7 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
               {/* 3. Build & Start Commands (Render Standard) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+                  <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                     Build Command
                   </label>
                   <div className="relative">
@@ -709,13 +1139,13 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                       value={buildCommand}
                       onChange={(e) => setBuildCommand(e.target.value)}
                       placeholder="e.g. npm install"
-                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+                  <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                     Start Command
                   </label>
                   <div className="relative">
@@ -725,22 +1155,22 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
                       value={startCommand}
                       onChange={(e) => setStartCommand(e.target.value)}
                       placeholder="e.g. npm start"
-                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
+                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-mono focus:outline-none focus:border-violet-500 transition-colors"
                     />
                   </div>
                 </div>
               </div>
 
               {/* Autonomous PR Dispatch Checkbox */}
-              <div className="p-3 rounded-xl bg-[#090D16] border border-slate-800 flex items-center justify-between">
+              <div className="p-3 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-slate-800 flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
-                  <ShieldCheck className="w-4 h-4 text-violet-400 shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                   <div>
-                    <div className="text-xs font-semibold text-white font-sans">
+                    <div className="text-xs font-semibold text-[#24292f] dark:text-white font-sans">
                       Autonomous PR Dispatch
                     </div>
-                    <div className="text-[10px] text-slate-400 font-mono">
-                      Allow Refactoring Planner agent to branch and draft PRs directly to GitHub
+                    <div className="text-[10px] text-[#57606a] dark:text-slate-400 font-mono">
+                      Allow Refactoring Planner agent to branch and draft PRs directly to {PROVIDER_META[selectedRepo.provider || 'github'].label}
                     </div>
                   </div>
                 </div>
@@ -755,13 +1185,14 @@ export default function Workspaces({ onLaunchInspect, currentRepoUrl = '' }) {
             </div>
 
             {/* Modal Actions */}
-            <div className="mt-6 pt-4 border-t border-[#1E293B] flex items-center justify-end gap-3">
+            <div className="mt-6 pt-4 border-t border-[#d0d7de] dark:border-[#30363d] flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={handleSaveConfig}
-                className="px-4 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+                disabled={isSavingConfig}
+                className="px-4 py-2 rounded-xl border border-[#d0d7de] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eaeef2] dark:hover:bg-slate-700 text-[#24292f] dark:text-slate-200 text-xs font-semibold transition-colors disabled:opacity-50"
               >
-                Save Configuration
+                {isSavingConfig ? 'Saving...' : 'Save Configuration'}
               </button>
 
               <button

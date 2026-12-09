@@ -8,12 +8,31 @@ export default {
   theme: {
     extend: {
       colors: {
+        ghLight: {
+          canvas: '#ffffff',
+          surface: '#f6f8fa',
+          border: '#d0d7de',
+          primary: '#24292f',
+          link: '#0969da',
+          success: '#1a7f37',
+          danger: '#cf222e'
+        },
+        ghDark: {
+          canvas: '#0d1117',
+          surface: '#161b22',
+          border: '#30363d',
+          primary: '#c9d1d9',
+          accent: '#58a6ff',
+          success: '#238636',
+          danger: '#f85149'
+        },
         canvas: {
-          dark: '#090D16',
-          slate: '#0F172A',
-          card: 'rgba(15, 23, 42, 0.75)',
-          border: '#1E293B',
-          hover: '#1e293b80'
+          dark: '#0d1117',
+          light: '#ffffff',
+          slate: '#161b22',
+          card: 'rgba(22, 27, 34, 0.85)',
+          border: '#30363d',
+          hover: '#21262d'
         },
         agent: {
           scanner: '#10B981',  // emerald
@@ -23,8 +42,8 @@ export default {
         }
       },
       fontFamily: {
-        sans: ['"Plus Jakarta Sans"', 'Inter', 'sans-serif'],
-        mono: ['"JetBrains Mono"', '"Fira Code"', 'SF Mono', 'monospace'],
+        sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'Helvetica', 'Arial', 'sans-serif'],
+        mono: ['ui-monospace', 'SFMono-Regular', '"SF Mono"', 'Menlo', 'Consolas', 'monospace'],
       },
       backdropBlur: {
         xs: '2px',
@@ -35,12 +54,11 @@ export default {
       },
       keyframes: {
         glowPulse: {
-          '0%': { boxShadow: '0 0 5px rgba(139, 92, 246, 0.3)' },
-          '100%': { boxShadow: '0 0 18px rgba(139, 92, 246, 0.7)' },
+          '0%': { boxShadow: '0 0 5px rgba(88, 166, 255, 0.3)' },
+          '100%': { boxShadow: '0 0 16px rgba(88, 166, 255, 0.6)' },
         }
       }
     },
   },
   plugins: [],
 }
-

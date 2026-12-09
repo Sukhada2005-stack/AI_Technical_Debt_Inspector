@@ -1,48 +1,42 @@
 import React from 'react';
-import { Sparkles, BrainCircuit, CheckCircle, ArrowRight, ShieldAlert, GitPullRequest } from 'lucide-react';
+import { Sparkles, BrainCircuit } from 'lucide-react';
 
 export default function ComprehensionSummary({ results }) {
   const summary = results?.comprehensionSummary || "The inspected codebase exhibits significant architectural debt...";
   const plan = results?.actionablePlan || [];
 
   return (
-    <div className="glass-panel rounded-2xl p-6 border border-[#1E293B] relative overflow-hidden">
-      {/* Decorative accent */}
-      <div className="absolute top-0 right-0 w-64 h-64 bg-violet-600/5 rounded-full blur-3xl pointer-events-none"></div>
-
+    <div className="glass-panel rounded-2xl p-6 border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] relative overflow-hidden">
       <div className="flex flex-col gap-5">
         
         {/* Title */}
-        <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+        <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-slate-800 pb-3">
           <div className="flex items-center gap-2.5">
-            <div className="p-2 rounded-lg bg-violet-500/10 text-violet-400 border border-violet-500/30">
+            <div className="p-2 rounded-lg bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-700/40">
               <BrainCircuit className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-white font-sans">
+              <h3 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
                 AI Code Comprehension Engine
               </h3>
-              <p className="text-xs text-slate-400 font-mono">
-                Functional intent comprehension generated prior to autonomous refactoring.
-              </p>
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono font-medium bg-violet-500/10 text-violet-300 border border-violet-500/30">
-            <Sparkles className="w-3.5 h-3.5 text-violet-400" />
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40">
+            <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
             Intent Verified
           </span>
         </div>
 
         {/* The Plain-English Explanation Box */}
-        <div className="bg-[#090D16]/90 rounded-xl p-4 border border-violet-500/20 relative">
+        <div className="bg-white dark:bg-[#0d1117] rounded-xl p-4 border border-[#d0d7de] dark:border-[#30363d] shadow-sm relative">
           <div className="flex items-start gap-3">
             <span className="text-lg">🤖</span>
             <div className="space-y-1">
-              <span className="text-xs uppercase font-mono font-bold tracking-wider text-violet-400">
+              <span className="text-xs uppercase font-mono font-bold tracking-wider text-blue-600 dark:text-blue-400">
                 Senior Developer Assessment:
               </span>
-              <p className="text-sm text-slate-200 leading-relaxed font-sans">
+              <p className="text-sm text-[#24292f] dark:text-slate-200 leading-relaxed font-sans">
                 {summary}
               </p>
             </div>
@@ -51,9 +45,9 @@ export default function ComprehensionSummary({ results }) {
 
         {/* Step-by-Step Remediation Plan */}
         <div>
-          <h4 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-3 flex items-center gap-2">
+          <h4 className="text-xs font-mono uppercase tracking-wider text-[#57606a] dark:text-slate-400 mb-3 flex items-center gap-2">
             <span>Actionable Refactoring Roadmap</span>
-            <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+            <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
               4 Steps
             </span>
           </h4>
@@ -62,20 +56,20 @@ export default function ComprehensionSummary({ results }) {
             {plan.map((item) => (
               <div 
                 key={item.step} 
-                className="p-3.5 rounded-xl bg-[#090D16]/60 border border-slate-800 hover:border-slate-700 transition-colors"
+                className="p-3.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] hover:border-blue-500/50 dark:hover:border-blue-500/50 shadow-sm transition-colors"
               >
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-mono font-bold text-violet-400">
+                  <span className="text-xs font-mono font-bold text-blue-600 dark:text-blue-400">
                     Step 0{item.step}
                   </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
                     {item.impact}
                   </span>
                 </div>
-                <h5 className="text-sm font-semibold text-white mb-1">
+                <h5 className="text-sm font-semibold text-[#24292f] dark:text-white mb-1">
                   {item.title}
                 </h5>
-                <p className="text-xs text-slate-400 leading-relaxed">
+                <p className="text-xs text-[#57606a] dark:text-slate-400 leading-relaxed">
                   {item.description}
                 </p>
               </div>
@@ -87,4 +81,3 @@ export default function ComprehensionSummary({ results }) {
     </div>
   );
 }
-

@@ -1,6 +1,5 @@
 import React from 'react';
 import IngestionBar from './IngestionBar';
-import AgentStatusGrid from './AgentStatusGrid';
 import MetricGauges from './MetricGauges';
 import ComprehensionSummary from './ComprehensionSummary';
 import CodeDiffViewer from './CodeDiffViewer';
@@ -31,9 +30,6 @@ export default function Dashboard({
         onLoadDemo={onLoadDemo}
       />
 
-      {/* Neon Agent Status Indicators (4 Workers) */}
-      <AgentStatusGrid activeStep={activeStep} scanResults={scanResults} />
-
       {/* Minimalist Circular SVG Data Gauges & Telemetry */}
       <MetricGauges results={scanResults} />
 
@@ -46,8 +42,8 @@ export default function Dashboard({
       {/* Interactive Dependency Graph Visualizer */}
       <DependencyGraph />
 
-      {/* Clean Sleek Footer (College group text completely removed) */}
-      <footer className="border-t border-slate-900/80 bg-[#090D16] py-6 text-center text-xs text-slate-500 font-mono">
+      {/* Clean Sleek Footer */}
+      <footer className="border-t border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] py-6 text-center text-xs text-[#57606a] dark:text-slate-500 font-mono transition-colors">
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
           <span>AI Technical Debt Inspector • Automated Multi-Agent Code Remediation</span>
           <span>© 2026. Enterprise Code Quality Platform.</span>
@@ -57,4 +53,3 @@ export default function Dashboard({
     </main>
   );
 }
-

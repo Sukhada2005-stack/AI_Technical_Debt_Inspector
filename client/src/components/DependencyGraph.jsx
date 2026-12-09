@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Network, GitFork, AlertOctagon, CheckCircle2, Info } from 'lucide-react';
+import { Network, Info } from 'lucide-react';
 
 export default function DependencyGraph({ graphData }) {
   const [selectedNode, setSelectedNode] = useState(graphData?.nodes?.[0] || null);
@@ -13,7 +13,6 @@ export default function DependencyGraph({ graphData }) {
     { id: '6', label: 'middleware/auth.js', type: 'debt', complexity: 'Medium (5.0)', incoming: 4, outgoing: 3, x: 260, y: 310 }
   ];
 
-  // Helper positions for static display
   const nodePositions = {
     '1': { x: 300, y: 150 },
     '2': { x: 110, y: 70 },
@@ -32,20 +31,20 @@ export default function DependencyGraph({ graphData }) {
   ];
 
   return (
-    <div className="glass-panel rounded-2xl border border-[#1E293B] p-6 relative overflow-hidden">
+    <div className="glass-panel rounded-2xl border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] p-6 relative overflow-hidden">
       
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-800/80 gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-[#d0d7de] dark:border-slate-800 gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="p-2 rounded-lg bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
+          <div className="p-2 rounded-lg bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-700/40">
             <Network className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="text-sm font-bold text-white font-sans flex items-center gap-2">
+            <h3 className="text-sm font-bold text-[#24292f] dark:text-white font-sans flex items-center gap-2">
               <span>Interactive Dependency & Coupling Graph</span>
-              <span className="text-xs font-mono text-slate-400">({nodes.length} Nodes • {edges.length} Vectors)</span>
+              <span className="text-xs font-mono text-[#57606a] dark:text-slate-400">({nodes.length} Nodes • {edges.length} Vectors)</span>
             </h3>
-            <p className="text-xs text-slate-400 font-mono">
+            <p className="text-xs text-[#57606a] dark:text-slate-400 font-mono">
               AST import tree visualizer showing architectural coupling and God Class bottlenecks.
             </p>
           </div>
@@ -54,12 +53,12 @@ export default function DependencyGraph({ graphData }) {
         {/* Legend */}
         <div className="flex items-center gap-3 text-xs font-mono">
           <div className="flex items-center gap-1.5">
-            <span className="w-3 h-0.5 bg-rose-500"></span>
-            <span className="text-rose-400">Tight Coupling / God Class</span>
+            <span className="w-3 h-0.5 bg-red-500"></span>
+            <span className="text-red-600 dark:text-red-400">Tight Coupling / God Class</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="w-3 h-0.5 bg-emerald-500"></span>
-            <span className="text-emerald-400">Healthy Imports</span>
+            <span className="w-3 h-0.5 bg-green-600"></span>
+            <span className="text-green-700 dark:text-green-400">Healthy Imports</span>
           </div>
         </div>
       </div>
@@ -67,17 +66,15 @@ export default function DependencyGraph({ graphData }) {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 mt-4 items-center">
         
         {/* SVG Network Graph Canvas */}
-        <div className="lg:col-span-8 bg-[#090D16]/90 rounded-xl border border-slate-800/80 p-2 relative h-[360px] overflow-hidden flex items-center justify-center">
+        <div className="lg:col-span-8 bg-white dark:bg-[#0d1117] rounded-xl border border-[#d0d7de] dark:border-[#30363d] p-2 relative h-[360px] overflow-hidden flex items-center justify-center shadow-inner">
           
           <svg className="w-full h-full" viewBox="0 0 600 360">
             <defs>
-              {/* Marker for red arrows */}
               <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="16" refY="4" orient="auto">
-                <path d="M0,0 L8,4 L0,8 Z" fill="#EF4444" />
+                <path d="M0,0 L8,4 L0,8 Z" fill="#cf222e" />
               </marker>
-              {/* Marker for green arrows */}
               <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="16" refY="4" orient="auto">
-                <path d="M0,0 L8,4 L0,8 Z" fill="#10B981" />
+                <path d="M0,0 L8,4 L0,8 Z" fill="#1a7f37" />
               </marker>
             </defs>
 
@@ -86,10 +83,9 @@ export default function DependencyGraph({ graphData }) {
               const src = nodePositions[edge.source] || { x: 300, y: 150 };
               const dst = nodePositions[edge.target] || { x: 100, y: 100 };
               const isTightlyCoupled = edge.type === 'tightly-coupled';
-              const strokeColor = isTightlyCoupled ? '#EF4444' : '#10B981';
+              const strokeColor = isTightlyCoupled ? '#cf222e' : '#1a7f37';
               const strokeDash = isTightlyCoupled ? '4,4' : 'none';
 
-              // Midpoint for vector label
               const midX = (src.x + dst.x) / 2;
               const midY = (src.y + dst.y) / 2;
 
@@ -109,11 +105,11 @@ export default function DependencyGraph({ graphData }) {
                   <text
                     x={midX}
                     y={midY - 4}
-                    fill={isTightlyCoupled ? '#FCA5A5' : '#6EE7B7'}
+                    fill={isTightlyCoupled ? '#cf222e' : '#1a7f37'}
                     fontSize="9"
                     fontFamily="monospace"
                     textAnchor="middle"
-                    className="select-none bg-[#090D16] px-1"
+                    className="select-none font-bold"
                   >
                     {edge.label}
                   </text>
@@ -121,13 +117,12 @@ export default function DependencyGraph({ graphData }) {
               );
             })}
 
-            {/* Translucent Dark Nodes */}
+            {/* Nodes */}
             {nodes.map((node) => {
               const pos = nodePositions[node.id] || { x: 300, y: 150 };
               const isSelected = selectedNode?.id === node.id;
               const isDebt = node.type === 'debt';
-              const borderColor = isDebt ? '#EF4444' : '#10B981';
-              const glowColor = isDebt ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
+              const borderColor = isDebt ? '#cf222e' : '#1a7f37';
 
               return (
                 <g 
@@ -136,18 +131,13 @@ export default function DependencyGraph({ graphData }) {
                   onClick={() => setSelectedNode(node)}
                   className="cursor-pointer"
                 >
-                  {/* Node Background */}
                   <rect
                     width="140"
                     height="50"
-                    rx="10"
-                    fill="rgba(15, 23, 42, 0.85)"
+                    rx="8"
+                    className="fill-white dark:fill-[#161b22] hover:fill-[#f6f8fa] dark:hover:fill-[#21262d] transition-colors"
                     stroke={borderColor}
                     strokeWidth={isSelected ? 2.5 : 1.2}
-                    style={{
-                      filter: isSelected ? `drop-shadow(0 0 10px ${glowColor})` : undefined
-                    }}
-                    className="transition-all hover:fill-slate-800"
                   />
 
                   {/* Indicator Dot */}
@@ -162,7 +152,7 @@ export default function DependencyGraph({ graphData }) {
                   <text
                     x="26"
                     y="22"
-                    fill="#F8FAFC"
+                    className="fill-[#24292f] dark:fill-white"
                     fontSize="11"
                     fontFamily="monospace"
                     fontWeight="600"
@@ -174,7 +164,7 @@ export default function DependencyGraph({ graphData }) {
                   <text
                     x="26"
                     y="37"
-                    fill={isDebt ? '#F87171' : '#34D399'}
+                    fill={isDebt ? '#cf222e' : '#1a7f37'}
                     fontSize="9"
                     fontFamily="monospace"
                   >
@@ -186,29 +176,29 @@ export default function DependencyGraph({ graphData }) {
           </svg>
 
           {/* Interactive Hint */}
-          <div className="absolute bottom-2 right-2 text-[10px] font-mono text-slate-500 bg-slate-900/80 px-2 py-1 rounded border border-slate-800">
+          <div className="absolute bottom-2 right-2 text-[10px] font-mono text-[#57606a] dark:text-slate-400 bg-white/90 dark:bg-slate-900/80 px-2 py-1 rounded border border-[#d0d7de] dark:border-slate-800 shadow-xs">
             Click any node to inspect coupling
           </div>
         </div>
 
         {/* Selected Node Details Card */}
-        <div className="lg:col-span-4 bg-[#090D16]/90 rounded-xl border border-slate-800/80 p-4 h-[360px] flex flex-col justify-between">
+        <div className="lg:col-span-4 bg-white dark:bg-[#0d1117] rounded-xl border border-[#d0d7de] dark:border-[#30363d] p-4 h-[360px] flex flex-col justify-between shadow-sm">
           <div>
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-3">
-              <span className="text-xs font-mono uppercase text-slate-400">Node Inspection</span>
+            <div className="flex items-center justify-between border-b border-[#d0d7de] dark:border-slate-800 pb-2 mb-3">
+              <span className="text-xs font-mono uppercase text-[#57606a] dark:text-slate-400">Node Inspection</span>
               <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
                 selectedNode?.type === 'debt' 
-                  ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' 
-                  : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                  ? 'bg-red-50 dark:bg-rose-950/30 text-red-600 dark:text-red-400 border-red-200 dark:border-rose-900/40' 
+                  : 'bg-green-50 dark:bg-emerald-950/30 text-green-700 dark:text-green-400 border-green-200 dark:border-emerald-900/40'
               }`}>
                 {selectedNode?.type === 'debt' ? 'High Coupling Debt' : 'Modular Standard'}
               </span>
             </div>
 
-            <h4 className="text-base font-bold text-white font-mono mb-1">
+            <h4 className="text-base font-bold text-[#24292f] dark:text-white font-mono mb-1">
               {selectedNode?.label || 'routes/auth.js'}
             </h4>
-            <p className="text-xs text-slate-400 leading-relaxed mb-4">
+            <p className="text-xs text-[#57606a] dark:text-slate-400 leading-relaxed mb-4">
               {selectedNode?.type === 'debt' 
                 ? 'Monolithic node with excessive incoming dependencies and direct database client entanglement. Violates Single Responsibility Principle.' 
                 : 'Isolated module adhering to loose coupling and clean boundaries.'}
@@ -216,30 +206,30 @@ export default function DependencyGraph({ graphData }) {
 
             {/* In/Out Metrics */}
             <div className="grid grid-cols-2 gap-2 mb-3">
-              <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 text-center">
-                <span className="text-lg font-bold text-white font-mono">
+              <div className="p-2.5 rounded-lg bg-[#f6f8fa] dark:bg-slate-900/80 border border-[#d0d7de] dark:border-slate-800 text-center">
+                <span className="text-lg font-bold text-[#24292f] dark:text-white font-mono">
                   {selectedNode?.incoming ?? 8}
                 </span>
-                <p className="text-[10px] font-mono text-slate-400 uppercase">Incoming Imports</p>
+                <p className="text-[10px] font-mono text-[#57606a] dark:text-slate-400 uppercase">Incoming Imports</p>
               </div>
-              <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 text-center">
-                <span className="text-lg font-bold text-white font-mono">
+              <div className="p-2.5 rounded-lg bg-[#f6f8fa] dark:bg-slate-900/80 border border-[#d0d7de] dark:border-slate-800 text-center">
+                <span className="text-lg font-bold text-[#24292f] dark:text-white font-mono">
                   {selectedNode?.outgoing ?? 12}
                 </span>
-                <p className="text-[10px] font-mono text-slate-400 uppercase">Outgoing Calls</p>
+                <p className="text-[10px] font-mono text-[#57606a] dark:text-slate-400 uppercase">Outgoing Calls</p>
               </div>
             </div>
 
-            <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800">
+            <div className="p-2.5 rounded-lg bg-[#f6f8fa] dark:bg-slate-900/80 border border-[#d0d7de] dark:border-slate-800">
               <div className="flex items-center justify-between text-xs font-mono">
-                <span className="text-slate-400">Cyclomatic Index:</span>
-                <span className="text-amber-400 font-bold">{selectedNode?.complexity ?? '18.2 (Spike)'}</span>
+                <span className="text-[#57606a] dark:text-slate-400">Cyclomatic Index:</span>
+                <span className="text-amber-600 dark:text-amber-400 font-bold">{selectedNode?.complexity ?? '18.2 (Spike)'}</span>
               </div>
             </div>
           </div>
 
-          <div className="pt-2 border-t border-slate-800 text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
-            <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          <div className="pt-2 border-t border-[#d0d7de] dark:border-slate-800 text-[11px] font-mono text-[#57606a] dark:text-slate-400 flex items-center gap-1.5">
+            <Info className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
             <span>Refactoring Planner suggests extracting into 3 sub-services.</span>
           </div>
         </div>
@@ -248,4 +238,3 @@ export default function DependencyGraph({ graphData }) {
     </div>
   );
 }
-

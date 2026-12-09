@@ -6,7 +6,8 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "free-port": "npx kill-port 5001"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

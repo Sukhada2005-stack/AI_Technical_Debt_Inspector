@@ -19,9 +19,23 @@ export default function App() {
     }
   });
 
-  // Handle redirect from Google OAuth callback
+  // Auth Modal state
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState('login'); // 'login' | 'signup'
+  const [externalRedWarning, setExternalRedWarning] = useState(null);
+  const [externalAuthError, setExternalAuthError] = useState(null);
+  const [githubCallbackNotice, setGithubCallbackNotice] = useState(null);
+
+  // Handle redirects from Google OAuth & GitHub App Installation callbacks
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const oauthError = params.get('error');
+    const githubStatus = params.get('github');
+    const githubError = params.get('github_error');
+    const provider = params.get('provider');
+    const providerStatus = params.get('status');
+    const providerError = params.get('provider_error');
+
     if (params.get('auth') === 'success') {
       const userRaw = params.get('user');
       if (userRaw) {
@@ -29,19 +43,39 @@ export default function App() {
           const userObj = JSON.parse(decodeURIComponent(userRaw));
           setCurrentUser(userObj);
           localStorage.setItem('ai_inspector_user', JSON.stringify(userObj));
-          setCurrentView('dashboard');
+          setCurrentView('workspaces');
         } catch (e) {
           console.error('[OAuth Callback Error]', e);
+          setExternalAuthError('Failed to parse Google login response. Please try again.');
+          setAuthModalMode('login');
+          setAuthModalOpen(true);
         }
       }
       window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (oauthError) {
+      setExternalAuthError(`Google Sign-In failed: ${oauthError}`);
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (githubStatus === 'connected') {
+      setCurrentView('workspaces');
+      setGithubCallbackNotice({ type: 'success', message: 'GitHub App connected and repositories synced.' });
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (githubError) {
+      setCurrentView('workspaces');
+      setGithubCallbackNotice({ type: 'error', message: githubError });
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (provider && providerStatus === 'connected') {
+      const label = provider === 'gitlab' ? 'GitLab' : provider === 'bitbucket' ? 'Bitbucket' : 'Git Provider';
+      setCurrentView('workspaces');
+      setGithubCallbackNotice({ type: 'success', message: `${label} connected and repositories synced.` });
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (provider && providerError) {
+      setCurrentView('workspaces');
+      setGithubCallbackNotice({ type: 'error', message: providerError });
+      window.history.replaceState({}, document.title, window.location.pathname);
     }
   }, []);
-
-  // Auth Modal state
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState('login'); // 'login' | 'signup'
-  const [externalRedWarning, setExternalRedWarning] = useState(null);
 
   // Core Inspection Dashboard State (Preserved exactly as shown in screenshot)
   const [repoUrl, setRepoUrl] = useState('https://github.com/acube-ai/legacy-auth-service');
@@ -236,12 +270,14 @@ export class AuthService {
   const handleOpenLogin = () => {
     setAuthModalMode('login');
     setExternalRedWarning(null);
+    setExternalAuthError(null);
     setAuthModalOpen(true);
   };
 
   const handleOpenSignup = () => {
     setAuthModalMode('signup');
     setExternalRedWarning(null);
+    setExternalAuthError(null);
     setAuthModalOpen(true);
   };
 
@@ -252,7 +288,7 @@ export class AuthService {
     } catch {
       // ignore
     }
-    setCurrentView('dashboard');
+    setCurrentView('workspaces');
   };
 
   const handleLogout = () => {
@@ -266,7 +302,7 @@ export class AuthService {
   };
 
   return (
-    <div className="min-h-screen bg-[#090D16] text-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] flex flex-col font-sans transition-colors duration-200">
       
       {currentView === 'landing' ? (
         /* ==================== LANDING PAGE VIEW ==================== */
@@ -274,7 +310,7 @@ export class AuthService {
           onOpenLogin={handleOpenLogin}
           onOpenSignup={handleOpenSignup}
           onOpenDocs={() => setCurrentView('docs')}
-          onDirectAccess={() => setCurrentView('dashboard')}
+          onDirectAccess={() => setCurrentView('workspaces')}
         />
       ) : currentView === 'docs' ? (
         /* ==================== DOCUMENTATION VIEW (NO SIDEBAR) ==================== */
@@ -282,11 +318,11 @@ export class AuthService {
           onBackToLanding={() => setCurrentView('landing')}
           onOpenLogin={handleOpenLogin}
           onOpenSignup={handleOpenSignup}
-          onDirectAccess={() => setCurrentView('dashboard')}
+          onDirectAccess={() => setCurrentView('workspaces')}
         />
       ) : (
         /* ==================== AUTHENTICATED WORKSPACE & DASHBOARD ==================== */
-        <div className="flex-1 flex flex-col min-h-screen bg-[#090D16]">
+        <div className="flex-1 flex flex-col min-h-screen bg-white dark:bg-[#0d1117] transition-colors duration-200">
           {/* Full-width Top Navbar (spans 100% across the top) */}
           <Navbar
             currentUser={currentUser}
@@ -305,7 +341,7 @@ export class AuthService {
             />
 
             {/* Main Content Area (Offset with pl-16 for collapsed sidebar) */}
-            <main className="flex-1 pl-16 min-w-0 transition-all duration-300">
+            <main className="flex-1 pl-16 min-w-0 transition-all duration-300 bg-white dark:bg-[#0d1117]">
               {currentView === 'dashboard' ? (
                 <Dashboard
                   repoUrl={repoUrl}
@@ -321,6 +357,9 @@ export class AuthService {
               ) : (
                 <Workspaces
                   currentRepoUrl={repoUrl}
+                  currentUser={currentUser}
+                  githubNotice={githubCallbackNotice}
+                  onClearGithubNotice={() => setGithubCallbackNotice(null)}
                   onLaunchInspect={(selectedRepoUrl, selectedBranch) => {
                     setRepoUrl(selectedRepoUrl);
                     setBranch(selectedBranch);
@@ -342,6 +381,8 @@ export class AuthService {
         onAuthSuccess={handleAuthSuccess}
         externalRedWarning={externalRedWarning}
         onClearExternalWarning={() => setExternalRedWarning(null)}
+        externalError={externalAuthError}
+        onClearExternalError={() => setExternalAuthError(null)}
       />
 
     </div>

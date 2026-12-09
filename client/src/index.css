@@ -3,60 +3,98 @@
 @tailwind utilities;
 
 :root {
+  --canvas-bg: #ffffff;
+  --surface-bg: #f6f8fa;
+  --border-color: #d0d7de;
+  --text-primary: #24292f;
+  --text-secondary: #57606a;
+  --color-link: #0969da;
+  --color-danger: #cf222e;
+  --color-success: #1a7f37;
+  --diff-del-bg: #ffebe9;
+  --diff-add-bg: #e6ffec;
+  color-scheme: light;
+}
+
+html.dark {
+  --canvas-bg: #0d1117;
+  --surface-bg: #161b22;
+  --border-color: #30363d;
+  --text-primary: #c9d1d9;
+  --text-secondary: #8b949e;
+  --color-link: #58a6ff;
+  --color-danger: #f85149;
+  --color-success: #238636;
+  --diff-del-bg: rgba(248, 81, 73, 0.28);
+  --diff-add-bg: rgba(63, 185, 80, 0.25);
   color-scheme: dark;
 }
 
 body {
   margin: 0;
-  background-color: #090D16;
-  color: #F8FAFC;
-  font-family: 'Plus Jakarta Sans', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--canvas-bg);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   overflow-x: hidden;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
-/* Developer-focused Monospace classes */
+/* Monospace Stack for Code, Diff Viewers, AST JSON Views */
 .font-mono,
 pre,
 code,
 .code-editor,
 .json-viewer {
-  font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', monospace;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 
-/* High-Contrast Glassmorphism Surfaces */
+/* GitHub Native Clean Card Surface */
 .glass-panel {
-  background: rgba(15, 23, 42, 0.75);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid #1E293B;
-  box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.5);
+  background-color: var(--surface-bg);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 1px 3px rgba(31, 35, 40, 0.08), 0 6px 16px rgba(0, 0, 0, 0.04);
+  transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+html.dark .glass-panel {
+  background-color: #161b22;
+  border: 1px solid #30363d;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4);
 }
 
 .glass-panel-hover {
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: all 0.2s ease;
 }
 
 .glass-panel-hover:hover {
-  border-color: #334155;
-  box-shadow: 0 8px 30px -4px rgba(0, 0, 0, 0.7);
+  border-color: #8c959f;
+  box-shadow: 0 3px 6px rgba(140, 149, 159, 0.15);
 }
 
-/* Custom Sleek Dark Scrollbar */
+html.dark .glass-panel-hover:hover {
+  border-color: #58a6ff;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
+}
+
+/* Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #090D16;
+  background: var(--canvas-bg);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1E293B;
+  background: var(--border-color);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: #8c959f;
 }
 
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #484f58;
+}

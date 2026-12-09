@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "AI Technical Debt Inspector - Automated Code Quality & Refactoring System",
   "scripts": {
-    "dev": "npm --prefix client run dev",
+    "dev": "node -e \"const { spawn } = require('node:child_process'); const opts = { stdio: 'inherit', shell: true }; const s = spawn('npm', ['--prefix', 'server', 'run', 'dev'], opts); const c = spawn('npm', ['--prefix', 'client', 'run', 'dev'], opts); const stop = () => { s.kill(); c.kill(); process.exit(0); }; process.on('SIGINT', stop); process.on('SIGTERM', stop);\"",
     "client": "npm --prefix client run dev",
     "server": "node server/src/index.js"
   }

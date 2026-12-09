@@ -9,6 +9,7 @@ node_modules/
 *.env
 client/.env
 server/.env
+*.pem
 
 # Production build outputs
 dist/
@@ -37,3 +38,4 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+

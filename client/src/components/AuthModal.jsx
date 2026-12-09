@@ -1,13 +1,27 @@
 import React, { useState, useEffect } from 'react';
 import { X, Eye, EyeOff, AlertCircle, CheckCircle2, Lock, Mail, User, Calendar, ArrowRight, ShieldCheck } from 'lucide-react';
 
+async function parseApiResponse(response) {
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return await response.json();
+  }
+  const text = await response.text();
+  if (response.status >= 500) {
+    throw new Error('Cannot reach the authentication server. Please ensure the backend server is running.');
+  }
+  throw new Error(text || `Unexpected server response (${response.status}).`);
+}
+
 export default function AuthModal({
   isOpen,
   onClose,
   initialMode = 'login',
   onAuthSuccess,
   externalRedWarning = null,
-  onClearExternalWarning
+  onClearExternalWarning,
+  externalError = null,
+  onClearExternalError
 }) {
   const [mode, setMode] = useState(initialMode); // 'login' | 'signup'
   const [showPassword, setShowPassword] = useState(false);
@@ -24,10 +38,10 @@ export default function AuthModal({
   // Sync mode with props and clear stale states when modal opens
   useEffect(() => {
     setMode(initialMode);
-    setErrorMessage('');
+    setErrorMessage(externalError || '');
     setSuccessMessage('');
     setRedWarning(externalRedWarning || null);
-  }, [initialMode, isOpen, externalRedWarning]);
+  }, [initialMode, isOpen, externalRedWarning, externalError]);
 
   // Keep track of red warning if redirected from login
   const [redWarning, setRedWarning] = useState(externalRedWarning);
@@ -44,6 +58,7 @@ export default function AuthModal({
     setSuccessMessage('');
     setRedWarning(null);
     if (onClearExternalWarning) onClearExternalWarning();
+    if (onClearExternalError) onClearExternalError();
   };
 
   const handleClose = () => {
@@ -57,6 +72,7 @@ export default function AuthModal({
     setSuccessMessage('');
     setRedWarning(null);
     if (onClearExternalWarning) onClearExternalWarning();
+    if (onClearExternalError) onClearExternalError();
   };
 
   // Submit Handler for Sign Up
@@ -65,7 +81,7 @@ export default function AuthModal({
     setErrorMessage('');
     setSuccessMessage('');
 
-    if (!firstName || !lastName || !email || !password || !dob) {
+    if (!firstName.trim() || !lastName.trim() || !email.trim() || !password || !dob.trim()) {
       setErrorMessage('Please fill in all fields (First name, Last name, Email, Password, Date of birth).');
       return;
     }
@@ -80,10 +96,16 @@ export default function AuthModal({
       const response = await fetch('/api/auth/signup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firstName, lastName, email, password, dob })
+        body: JSON.stringify({
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          email: email.trim(),
+          password,
+          dob
+        })
       });
 
-      const data = await response.json();
+      const data = await parseApiResponse(response);
 
       if (!response.ok) {
         throw new Error(data.error || 'Failed to sign up.');
@@ -91,6 +113,7 @@ export default function AuthModal({
 
       setSuccessMessage('Account created successfully! Redirecting to workspace...');
       if (onClearExternalWarning) onClearExternalWarning();
+      if (onClearExternalError) onClearExternalError();
       setRedWarning(null);
 
       setTimeout(() => {
@@ -111,7 +134,7 @@ export default function AuthModal({
     setErrorMessage('');
     setSuccessMessage('');
 
-    if (!email || !password) {
+    if (!email.trim() || !password) {
       setErrorMessage('Please provide both your email address and password.');
       return;
     }
@@ -121,10 +144,10 @@ export default function AuthModal({
       const response = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password })
+        body: JSON.stringify({ email: email.trim(), password })
       });
 
-      const data = await response.json();
+      const data = await parseApiResponse(response);
 
       // Check if user was not found (unregistered user directly trying to log in)
       if (response.status === 404 && data.notRegistered) {
@@ -153,24 +176,42 @@ export default function AuthModal({
     }
   };
 
-  // Google OAuth Flow Trigger — redirects to backend which initiates Google consent screen
-  const handleGoogleClick = () => {
-    window.location.href = 'http://localhost:5000/auth/google';
+  // Google OAuth Flow Trigger — verify backend & OAuth config before leaving SPA
+  const handleGoogleClick = async () => {
+    setErrorMessage('');
+    setSuccessMessage('');
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/google/status');
+      const data = await parseApiResponse(response);
+      if (!response.ok || !data.configured) {
+        throw new Error(
+          'Google OAuth is not configured on the backend server. Please check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in server/.env.'
+        );
+      }
+      window.location.href = '/auth/google';
+    } catch (err) {
+      setErrorMessage(
+        err.message ||
+          'Cannot reach the authentication server. Please ensure the backend server is running.'
+      );
+      setLoading(false);
+    }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
       
       {/* Modal Surface */}
-      <div className="relative w-full max-w-md bg-[#0F172A] border border-[#1E293B] rounded-2xl p-6 sm:p-8 shadow-2xl shadow-black/80 text-slate-100 overflow-hidden">
+      <div className="relative w-full max-w-md bg-white dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] rounded-2xl p-6 sm:p-8 shadow-2xl text-[#24292f] dark:text-slate-100 overflow-hidden transition-colors duration-200">
         
         {/* Glow Accent */}
-        <div className="absolute top-0 right-0 -mr-20 -mt-20 w-60 h-60 bg-violet-600/10 rounded-full blur-3xl pointer-events-none"></div>
+        <div className="absolute top-0 right-0 -mr-20 -mt-20 w-60 h-60 bg-blue-600/10 rounded-full blur-3xl pointer-events-none"></div>
 
         {/* Close Button */}
         <button
           onClick={handleClose}
-          className="absolute top-4 right-4 p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+          className="absolute top-4 right-4 p-2 text-[#57606a] dark:text-slate-400 hover:text-[#24292f] dark:hover:text-white rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           aria-label="Close modal"
         >
           <X className="w-5 h-5" />
@@ -178,15 +219,15 @@ export default function AuthModal({
 
         {/* Header */}
         <div className="mb-6">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-medium bg-violet-500/10 text-violet-400 border border-violet-500/20 mb-2">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-medium bg-violet-500/10 text-violet-400 border border-blue-500/20 mb-2">
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>Developer Authentication</span>
           </div>
 
-          <h2 className="text-xl sm:text-2xl font-bold text-white tracking-tight font-sans">
+          <h2 className="text-xl sm:text-2xl font-bold text-[#24292f] dark:text-white tracking-tight font-sans">
             {mode === 'login' ? 'Log in to your account' : 'Create a developer account'}
           </h2>
-          <p className="text-xs text-slate-400 mt-1 font-sans">
+          <p className="text-xs text-[#57606a] dark:text-slate-400 mt-1 font-sans">
             {mode === 'login' 
               ? 'Access real-time code health metrics and autonomous refactoring.' 
               : 'Join to inspect codebases, detect security risks, and automate PRs.'}
@@ -195,24 +236,24 @@ export default function AuthModal({
 
         {/* REQUIRED CONDITIONAL RED WARNING MESSAGE WHEN REDIRECTED FROM LOGIN */}
         {mode === 'signup' && redWarning && (
-          <div className="mb-4 p-3.5 rounded-xl bg-red-950/40 border border-red-500/60 text-red-400 text-xs sm:text-sm font-semibold flex items-center gap-2.5 shadow-lg shadow-red-950/30 animate-pulse">
-            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+          <div className="mb-4 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/60 text-red-700 dark:text-red-400 text-xs sm:text-sm font-semibold flex items-center gap-2.5 shadow-sm dark:shadow-lg dark:shadow-red-950/30 animate-pulse">
+            <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
             <span>{redWarning}</span>
           </div>
         )}
 
         {/* General Error Banner */}
         {errorMessage && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-950/30 border border-rose-800 text-rose-300 text-xs flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          <div className="mb-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {/* Success Banner */}
         {successMessage && (
-          <div className="mb-4 p-3 rounded-xl bg-emerald-950/30 border border-emerald-800 text-emerald-300 text-xs flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div className="mb-4 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>{successMessage}</span>
           </div>
         )}
@@ -222,7 +263,7 @@ export default function AuthModal({
           /* ==================== LOGIN FORM ==================== */
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+              <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                 Email Address
               </label>
               <div className="relative">
@@ -233,13 +274,13 @@ export default function AuthModal({
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@company.com"
                   required
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-sm font-sans focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 transition-colors"
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-sm font-sans focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-violet-500 transition-colors"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-mono font-medium text-slate-300 mb-1.5">
+              <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1.5">
                 Password
               </label>
               <div className="relative">
@@ -250,12 +291,12 @@ export default function AuthModal({
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
                   required
-                  className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-sm font-sans focus:outline-none focus:border-violet-500 focus:ring-1 focus:ring-violet-500 transition-colors"
+                  className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-sm font-sans focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-violet-500 transition-colors"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -265,7 +306,7 @@ export default function AuthModal({
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-2.5 px-4 rounded-xl font-semibold text-sm bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white shadow-lg shadow-violet-900/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+              className="w-full py-2.5 px-4 rounded-xl font-semibold text-sm bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white shadow-lg shadow-violet-900/20 dark:shadow-violet-900/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {loading ? 'Verifying with Bcrypt...' : 'Log In'}
               <ArrowRight className="w-4 h-4" />
@@ -276,7 +317,7 @@ export default function AuthModal({
           <form onSubmit={handleSignUp} className="space-y-3.5">
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-mono font-medium text-slate-300 mb-1">
+                <label className="block text-[11px] font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1">
                   First Name
                 </label>
                 <div className="relative">
@@ -287,13 +328,13 @@ export default function AuthModal({
                     onChange={(e) => setFirstName(e.target.value)}
                     placeholder="e.g., James"
                     required
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-violet-500 transition-colors"
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-[11px] font-mono font-medium text-slate-300 mb-1">
+                <label className="block text-[11px] font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1">
                   Last Name
                 </label>
                 <div className="relative">
@@ -304,14 +345,14 @@ export default function AuthModal({
                     onChange={(e) => setLastName(e.target.value)}
                     placeholder="e.g., Bowell"
                     required
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-violet-500 transition-colors"
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </div>
               </div>
             </div>
 
             <div>
-              <label className="block text-[11px] font-mono font-medium text-slate-300 mb-1">
+              <label className="block text-[11px] font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1">
                 Email Address
               </label>
               <div className="relative">
@@ -322,14 +363,14 @@ export default function AuthModal({
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="developer@gmail.com"
                   required
-                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-violet-500 transition-colors"
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-blue-500 transition-colors"
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-mono font-medium text-slate-300 mb-1">
+                <label className="block text-[11px] font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1">
                   Password
                 </label>
                 <div className="relative">
@@ -340,12 +381,12 @@ export default function AuthModal({
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Min 6 chars"
                     required
-                    className="w-full pl-8 pr-7 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-violet-500 transition-colors"
+                    className="w-full pl-8 pr-7 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-sans focus:outline-none focus:border-blue-500 transition-colors"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
                   >
                     {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                   </button>
@@ -353,7 +394,7 @@ export default function AuthModal({
               </div>
 
               <div>
-                <label className="block text-[11px] font-mono font-medium text-slate-300 mb-1">
+                <label className="block text-[11px] font-mono font-medium text-[#24292f] dark:text-slate-300 mb-1">
                   Date of Birth
                 </label>
                 <div className="relative">
@@ -363,7 +404,7 @@ export default function AuthModal({
                     value={dob}
                     onChange={(e) => setDob(e.target.value)}
                     required
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#090D16] border border-[#1E293B] text-slate-100 text-xs sm:text-sm font-sans focus:outline-none focus:border-violet-500 transition-colors cursor-pointer"
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 text-xs sm:text-sm font-sans focus:outline-none focus:border-blue-500 transition-colors cursor-pointer"
                   />
                 </div>
               </div>
@@ -372,7 +413,7 @@ export default function AuthModal({
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-2.5 px-4 rounded-xl font-semibold text-sm bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white shadow-lg shadow-violet-900/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50 mt-2"
+              className="w-full py-2.5 px-4 rounded-xl font-semibold text-sm bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white shadow-lg shadow-violet-900/20 dark:shadow-violet-900/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50 mt-2"
             >
               {loading ? 'Hashing & Storing in Users Table...' : 'Sign Up & Continue'}
               <ArrowRight className="w-4 h-4" />
@@ -383,10 +424,10 @@ export default function AuthModal({
         {/* Divider */}
         <div className="relative my-4">
           <div className="absolute inset-0 flex items-center">
-            <div className="w-full border-t border-slate-800"></div>
+            <div className="w-full border-t border-[#d0d7de] dark:border-slate-800"></div>
           </div>
           <div className="relative flex justify-center text-[11px] uppercase font-mono">
-            <span className="bg-[#0F172A] px-3 text-slate-500">or</span>
+            <span className="bg-white dark:bg-[#161b22] px-3 text-slate-500">or</span>
           </div>
         </div>
 
@@ -395,7 +436,7 @@ export default function AuthModal({
           type="button"
           onClick={handleGoogleClick}
           disabled={loading}
-          className="w-full py-2.5 px-4 rounded-xl border border-slate-700 bg-slate-900/60 hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center justify-center gap-2.5 transition-colors group disabled:opacity-50"
+          className="w-full py-2.5 px-4 rounded-xl border border-[#d0d7de] dark:border-slate-700 bg-white dark:bg-slate-900/60 hover:bg-[#f6f8fa] dark:hover:bg-slate-800 text-[#24292f] dark:text-slate-200 text-xs font-semibold flex items-center justify-center gap-2.5 transition-colors group disabled:opacity-50"
         >
           <svg className="w-4 h-4" viewBox="0 0 24 24">
             <path
@@ -419,7 +460,7 @@ export default function AuthModal({
         </button>
 
         {/* Footer Switch */}
-        <div className="mt-5 text-center text-xs font-sans text-slate-400">
+        <div className="mt-5 text-center text-xs font-sans text-[#57606a] dark:text-slate-400">
           {mode === 'login' ? (
             <p>
               Don't have an account?{' '}
