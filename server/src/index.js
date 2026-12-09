@@ -21,11 +21,23 @@ import {
   getAllProviderConnections,
   deleteProviderConnection,
   getProviderRepositories,
-  updateRepositoryConfig
+  updateRepositoryConfig,
+  updateRepositoryBranches,
+  saveRepositoryReview,
+  getRepositoryReview,
+  savePullRequestReview,
+  getPullRequestReview
 } from './db.js';
 import * as scanner from './scanner.js';
 import * as agent from './agent.js';
-import { fetchRepoSourceFiles } from './repoFetcher.js';
+import {
+  fetchRepoSourceFiles,
+  fetchRepoBranches,
+  commitFileToRepo,
+  fetchRepoPullRequests,
+  fetchPullRequestDetailsAndFiles,
+  createRepoPullRequest
+} from './repoFetcher.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1700,6 +1712,980 @@ app.get('/api/scan/:id', (req, res) => {
     return res.status(404).json({ error: 'Scan not found' });
   }
   res.json(scan);
+});
+
+// ==========================================
+// RefactorPilot: Contract-Safe Alternative 1 Pipeline & Commit Routes
+// ==========================================
+
+const refactorReviews = new Map();
+
+function extractModuleSymbols(code = '', filePath = '') {
+  const exported = new Set();
+  const imported = new Set();
+
+  if (filePath.endsWith('.py')) {
+    for (const m of code.matchAll(/^\s*(?:async\s+)?(?:def|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)/gm)) {
+      if (!m[1].startsWith('_')) exported.add(m[1]);
+    }
+    for (const m of code.matchAll(/^\s*(?:from|import)\s+([a-zA-Z0-9_.]+)/gm)) {
+      imported.add(m[1]);
+    }
+  } else {
+    for (const m of code.matchAll(/export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g)) {
+      exported.add(m[1]);
+    }
+    for (const m of code.matchAll(/export\s+default\s+(?:function|class)?\s*([a-zA-Z_$][a-zA-Z0-9_$]*)?/g)) {
+      exported.add(m[1] || 'default');
+    }
+    for (const m of code.matchAll(/export\s*\{([^}]+)\}/g)) {
+      for (const item of m[1].split(',')) {
+        const clean = item.trim().split(/\s+as\s+/).pop()?.trim();
+        if (clean) exported.add(clean);
+      }
+    }
+    for (const m of code.matchAll(/(?:module\.exports\s*=\s*\{([^}]+)\}|exports\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=)/g)) {
+      if (m[2]) exported.add(m[2]);
+      if (m[1]) {
+        for (const item of m[1].split(',')) {
+          const clean = item.trim().split(':')[0]?.trim();
+          if (clean) exported.add(clean);
+        }
+      }
+    }
+    for (const m of code.matchAll(/(?:from\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\s+['"]([^'"]+)['"])/g)) {
+      const ref = m[1] || m[2] || m[3];
+      if (ref) imported.add(ref);
+    }
+  }
+
+  return {
+    exportedSymbols: Array.from(exported),
+    importedModules: Array.from(imported)
+  };
+}
+
+function buildContractIndex(fileAnalyses) {
+  const index = new Map();
+  const parsedMap = new Map();
+
+  for (const f of fileAnalyses) {
+    const syms = extractModuleSymbols(f.content, f.path);
+    parsedMap.set(f.path, syms);
+    index.set(f.path, {
+      exportedSymbols: syms.exportedSymbols,
+      importedModules: syms.importedModules,
+      dependentCallers: []
+    });
+  }
+
+  for (const caller of fileAnalyses) {
+    const callerImports = parsedMap.get(caller.path)?.importedModules || [];
+    for (const rawImp of callerImports) {
+      const normImp = rawImp.replace(/^(\.\.?\/)+/, '').replace(/\./g, '/');
+      if (!normImp) continue;
+
+      for (const target of fileAnalyses) {
+        if (target.path === caller.path) continue;
+        const targetNoExt = target.path.replace(/\.[^.]+$/, '');
+        const baseName = targetNoExt.split('/').pop();
+        if (targetNoExt.endsWith(normImp) || (baseName && normImp.endsWith(baseName) && normImp.includes('/'))) {
+          const importLine = (caller.content.split(/\r\n|\r|\n/).find((l) => l.includes(rawImp)) || rawImp).trim().slice(0, 140);
+          index.get(target.path).dependentCallers.push({
+            callerPath: caller.path,
+            usageSnippet: importLine
+          });
+        }
+      }
+    }
+  }
+
+  return index;
+}
+
+function verifyExportCompatibility(originalCode, cleanedCode, filePath, dependentCallers = []) {
+  const before = extractModuleSymbols(originalCode, filePath).exportedSymbols;
+  const afterSet = new Set(extractModuleSymbols(cleanedCode, filePath).exportedSymbols);
+  const missing = before.filter((sym) => sym !== 'default' && !afterSet.has(sym));
+
+  if (missing.length > 0 && dependentCallers.length > 0) {
+    return {
+      compatible: false,
+      status: 'Warning',
+      note: `Potential breaking change: exported symbol(s) [${missing.join(', ')}] referenced by ${dependentCallers.length} sibling module(s) were altered or removed.`
+    };
+  }
+  if (missing.length > 0) {
+    return {
+      compatible: true,
+      status: 'Verified (No Callers)',
+      note: `Refactored export(s) [${missing.join(', ')}] cleanly; no dependent sibling imports detected.`
+    };
+  }
+  return {
+    compatible: true,
+    status: 'Contract Preserved',
+    note: dependentCallers.length
+      ? `All ${before.length} exported symbol(s) preserved for ${dependentCallers.length} dependent module(s).`
+      : 'All public signatures preserved; safe for independent commit.'
+  };
+}
+
+function computeUnifiedDiffLines(originalText = '', refactoredText = '', contextLines = 3) {
+  const oldLines = originalText.split(/\r\n|\r|\n/);
+  const newLines = refactoredText.split(/\r\n|\r|\n/);
+  const n = oldLines.length;
+  const m = newLines.length;
+
+  // Strip identical prefix & suffix lines first so large files with localized edits stay tiny for LCS
+  let start = 0;
+  while (start < n && start < m && oldLines[start] === newLines[start]) {
+    start += 1;
+  }
+
+  let endOld = n - 1;
+  let endNew = m - 1;
+  while (endOld >= start && endNew >= start && oldLines[endOld] === newLines[endNew]) {
+    endOld -= 1;
+    endNew -= 1;
+  }
+
+  if (start > endOld && start > endNew) {
+    return {
+      hasChanges: false,
+      additions: 0,
+      deletions: 0,
+      lines: []
+    };
+  }
+
+  const prefixOps = [];
+  for (let p = 0; p < start; p += 1) {
+    prefixOps.push({ type: 'context', oldLine: p + 1, newLine: p + 1, content: oldLines[p] });
+  }
+
+  const midOld = oldLines.slice(start, endOld + 1);
+  const midNew = newLines.slice(start, endNew + 1);
+  const mn = midOld.length;
+  const mm = midNew.length;
+
+  const midOps = [];
+  if (mn * mm <= 400000) {
+    const dp = Array.from({ length: mn + 1 }, () => new Uint32Array(mm + 1));
+    for (let i = mn - 1; i >= 0; i -= 1) {
+      for (let j = mm - 1; j >= 0; j -= 1) {
+        if (midOld[i] === midNew[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < mn && j < mm) {
+      if (midOld[i] === midNew[j]) {
+        midOps.push({ type: 'context', oldLine: start + i + 1, newLine: start + j + 1, content: midOld[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        midOps.push({ type: 'del', oldLine: start + i + 1, newLine: null, content: midOld[i] });
+        i += 1;
+      } else {
+        midOps.push({ type: 'add', oldLine: null, newLine: start + j + 1, content: midNew[j] });
+        j += 1;
+      }
+    }
+    while (i < mn) {
+      midOps.push({ type: 'del', oldLine: start + i + 1, newLine: null, content: midOld[i] });
+      i += 1;
+    }
+    while (j < mm) {
+      midOps.push({ type: 'add', oldLine: null, newLine: start + j + 1, content: midNew[j] });
+      j += 1;
+    }
+  } else {
+    for (let i = 0; i < mn; i += 1) {
+      midOps.push({ type: 'del', oldLine: start + i + 1, newLine: null, content: midOld[i] });
+    }
+    for (let j = 0; j < mm; j += 1) {
+      midOps.push({ type: 'add', oldLine: null, newLine: start + j + 1, content: midNew[j] });
+    }
+  }
+
+  const suffixOps = [];
+  for (let s = 1; endOld + s < n; s += 1) {
+    suffixOps.push({
+      type: 'context',
+      oldLine: endOld + s + 1,
+      newLine: endNew + s + 1,
+      content: oldLines[endOld + s]
+    });
+  }
+
+  const ops = [...prefixOps, ...midOps, ...suffixOps];
+
+  // Filter context lines to +/- contextLines around actual edits so unified diff stays focused
+  const changeIndices = [];
+  for (let idx = 0; idx < ops.length; idx += 1) {
+    if (ops[idx].type !== 'context') changeIndices.push(idx);
+  }
+  if (changeIndices.length === 0) {
+    return {
+      hasChanges: false,
+      additions: 0,
+      deletions: 0,
+      lines: ops.slice(0, Math.min(12, ops.length))
+    };
+  }
+
+  const keep = new Set();
+  for (const cIdx of changeIndices) {
+    for (let k = Math.max(0, cIdx - contextLines); k <= Math.min(ops.length - 1, cIdx + contextLines); k += 1) {
+      keep.add(k);
+    }
+  }
+
+  const unifiedLines = [];
+  let prevKept = -1;
+  for (let idx = 0; idx < ops.length; idx += 1) {
+    if (!keep.has(idx)) continue;
+    if (prevKept !== -1 && idx - prevKept > 1) {
+      unifiedLines.push({ type: 'hunk', oldLine: null, newLine: null, content: `@@ line ${ops[idx].oldLine || ops[idx].newLine} @@` });
+    }
+    unifiedLines.push(ops[idx]);
+    prevKept = idx;
+  }
+
+  return {
+    hasChanges: true,
+    additions: ops.filter((o) => o.type === 'add').length,
+    deletions: ops.filter((o) => o.type === 'del').length,
+    lines: unifiedLines
+  };
+}
+
+function inferCohort(filePath = '') {
+  const lower = filePath.toLowerCase();
+  if (/(auth|security|token|oauth)/.test(lower)) return 'Security & Auth';
+  if (/(db|database|sql|model|schema)/.test(lower)) return 'Database Layer';
+  if (/(route|controller|api|endpoint|server)/.test(lower)) return 'Backend API';
+  if (/(component|page|view|ui|\.jsx|\.tsx)/.test(lower)) return 'Frontend UI';
+  if (/(test|spec)/.test(lower)) return 'Tests & QA';
+  return 'Core Module';
+}
+
+function buildFallbackPrompt(filePath, findings = [], contractCtx = {}) {
+  const issuesText = findings
+    .slice(0, 6)
+    .map((f) => `- Line ${f.line ?? '?'} (${f.severity}): ${f.title}${f.suggestion ? ` -> ${f.suggestion}` : ''}`)
+    .join('\n');
+  const callers = (contractCtx.dependentCallers || []).map((c) => c.callerPath).join(', ') || 'none detected';
+  return (
+    `Refactor "${filePath}" to eliminate the following technical debt and security issues:\n` +
+    `${issuesText || '- Review complexity, error handling, and dead code.'}\n\n` +
+    `Constraints:\n` +
+    `1. Preserve existing exported symbols (${(contractCtx.exportedSymbols || []).join(', ') || 'all public exports'}) so dependent modules (${callers}) continue working without modifications.\n` +
+    `2. Replace any hardcoded credentials or secrets with environment variable lookups.\n` +
+    `3. Maintain identical functional behavior while reducing nesting and duplication.`
+  );
+}
+
+const pullRequestReviews = new Map();
+
+function buildReadableSummaryText({ fetched, fileAnalyses, walkthroughRows, critiques, laymanPoints, totalIssues, totalHigh, totalMedium, totalLow, prMeta }) {
+  const scopeTitle = prMeta
+    ? `Pull Request #${prMeta.number} ("${prMeta.title}") targeting branch "${fetched.branch}"`
+    : `branch "${fetched.branch}" of ${fetched.fullName}`;
+
+  const walkthroughOverview =
+    totalIssues > 0
+      ? `Completed a comprehensive review of ${scopeTitle} across ${fileAnalyses.length} source file(s). Found ${totalIssues} item(s) to tighten (${totalHigh} high-priority security/reliability risks, ${totalMedium} medium maintainability items, and ${totalLow} minor cleanups) concentrated in ${walkthroughRows.length} file(s)—with contract-safe refactoring prepared so caller modules keep working seamlessly.`
+      : `Completed a full scan of ${scopeTitle} across ${fileAnalyses.length} source file(s). Everything looks clean with zero high-risk vulnerabilities or broken caller contracts detected.`;
+
+  let reviewSummary = '';
+  if (laymanPoints.length > 0) {
+    reviewSummary =
+      `${laymanPoints.slice(0, 3).join(' ')} ` +
+      `In plain language: these improvements resolve risky patterns and clean up cluttered logic inside only the flagged files, so other parts of the project continue working smoothly without breaking existing behavior.`;
+  } else if (totalIssues > 0) {
+    const topFileNames = critiques.slice(0, 3).map((c) => c.filePath).join(', ');
+    reviewSummary =
+      `This review scanned ${fileAnalyses.length} file(s) and spotted ${totalIssues} improvement opportunities mainly in ${topFileNames || 'the flagged modules'}. Fixing them hardens security, trims repetitive code, and keeps every connected module working untouched.`;
+  } else {
+    reviewSummary = `This ${prMeta ? 'pull request' : 'branch'} is in great shape! The reviewed files show clean structure, manageable complexity, and no high-risk vulnerabilities or leaked secrets.`;
+  }
+
+  return { walkthroughOverview, reviewSummary };
+}
+
+async function executeFourStageDebtReview({
+  fetched,
+  provider,
+  prMeta = null,
+  changedFilePaths = [],
+  patchByPath = new Map(),
+  updateJob
+}) {
+  const stageLabels = [
+    'Stage 1: Running repo-wide local AST, complexity & secret scan...',
+    'Stage 2: Extracting cross-module exports & dependent caller contracts...',
+    'Stage 3: Running contract-safe AI review & PR-aware optimization...',
+    'Stage 4: Verifying interface compatibility & building review reports...'
+  ];
+
+  // Stage 1: Repo-wide local scan + redaction + complexity + dependency index
+  updateJob({ activeStage: 1, stageLabel: stageLabels[1] });
+  const changedSet = new Set(changedFilePaths);
+  const fileAnalyses = fetched.files.map((file) => {
+    const staticFindings = scanner.runAll(file.content, file.path);
+    const safeCode = scanner.redact(file.content);
+    const complexity = estimateCyclomaticComplexity(file.content);
+    const isPrChanged = Boolean(file.isPrChanged || changedSet.has(file.path));
+    const riskScore =
+      staticFindings.reduce((sum, f) => sum + (SEVERITY_WEIGHT[f.severity] ?? 1), 0) +
+      (complexity >= 12 ? 3 : complexity >= 8 ? 1 : 0) +
+      (isPrChanged ? 6 : 0);
+    return {
+      ...file,
+      isPrChanged,
+      staticFindings,
+      safeCode,
+      complexity,
+      riskScore
+    };
+  });
+
+  const contractIndex = buildContractIndex(fileAnalyses);
+
+  // Stage 2: Rank debt/PR-changed files & select Stage 3 AI targets (up to 3 <= 22 KB)
+  updateJob({ activeStage: 2, stageLabel: stageLabels[2] });
+  const sortedFiles = [...fileAnalyses].sort((a, b) => {
+    if (b.isPrChanged !== a.isPrChanged) return b.isPrChanged ? 1 : -1;
+    if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
+    return b.complexity - a.complexity || b.size - a.size;
+  });
+
+  const flaggedFiles = sortedFiles.filter((f) => f.isPrChanged || f.staticFindings.length > 0 || f.complexity >= 6);
+  const aiEligible = (flaggedFiles.length ? flaggedFiles : sortedFiles).filter((f) => f.size <= 22000);
+  const aiTargets = (aiEligible.length ? aiEligible : sortedFiles.filter((f) => f.size <= 22000)).slice(0, 3);
+
+  // Stage 3: Contract-preserving AI review on top targets in parallel
+  updateJob({ activeStage: 3, stageLabel: stageLabels[3] });
+  const aiByPath = new Map();
+  if (process.env.GEMINI_API_KEY && aiTargets.length > 0) {
+    await Promise.allSettled(
+      aiTargets.map(async (target) => {
+        const contractCtx = contractIndex.get(target.path) || {};
+        const filePrCtx = prMeta
+          ? { ...prMeta, patch: patchByPath.get(target.path) || '' }
+          : null;
+        try {
+          const aiData = await agent.analyzeWithContractContext(
+            target.safeCode,
+            target.path,
+            target.staticFindings,
+            contractCtx,
+            filePrCtx
+          );
+          aiByPath.set(target.path, aiData);
+        } catch (aiErr) {
+          console.warn(`[RefactorPilot AI Fallback] ${target.path}:`, aiErr.message);
+        }
+      })
+    );
+  }
+
+  // Stage 4: Compatibility verification, unified diffs & readable report synthesis
+  const walkthroughRows = [];
+  const critiques = [];
+  let totalHigh = 0;
+  let totalMedium = 0;
+  let totalLow = 0;
+  const laymanPoints = [];
+
+  for (const file of sortedFiles) {
+    const ai = aiByPath.get(file.path) || null;
+    const contractCtx = contractIndex.get(file.path) || {};
+    const aiFindings = (ai?.findings || []).map((item) => ({ ...item, filePath: file.path }));
+    const staticMapped = file.staticFindings.map((item) => ({ ...item, filePath: file.path }));
+    const mergedFindings = [...staticMapped, ...aiFindings].sort(
+      (a, b) => (SEVERITY_RANK[a?.severity] ?? 5) - (SEVERITY_RANK[b?.severity] ?? 5)
+    );
+
+    for (const f of mergedFindings) {
+      const sev = String(f?.severity || 'low').toLowerCase();
+      if (sev === 'critical' || sev === 'high') totalHigh += 1;
+      else if (sev === 'medium') totalMedium += 1;
+      else totalLow += 1;
+    }
+
+    const cleanedCode = ai?.cleaned_code && ai.cleaned_code.trim() ? ai.cleaned_code : file.safeCode;
+    const diffResult = computeUnifiedDiffLines(file.safeCode, cleanedCode, 3);
+    const compatCheck = verifyExportCompatibility(
+      file.safeCode,
+      cleanedCode,
+      file.path,
+      contractCtx.dependentCallers || []
+    );
+
+    const topSev = mergedFindings[0]?.severity || (file.complexity >= 12 ? 'medium' : 'low');
+
+    if (file.isPrChanged || mergedFindings.length > 0 || ai || file.complexity >= 8) {
+      walkthroughRows.push({
+        cohort: ai?.cohort || inferCohort(file.path),
+        filePath: file.path,
+        isPrChanged: file.isPrChanged,
+        severity: topSev,
+        issueCount: mergedFindings.length,
+        summary:
+          ai?.summary ||
+          (mergedFindings.length
+            ? `Found ${mergedFindings.length} technical debt / quality finding(s) (complexity ${file.complexity}). Top concerns: ${mergedFindings
+                .slice(0, 2)
+                .map((m) => m.title)
+                .join(' and ')}.`
+            : file.isPrChanged
+            ? `Modified in PR (complexity ${file.complexity}); reviewed cleanly with external exports verified intact.`
+            : `Elevated cyclomatic complexity (${file.complexity})—good candidate for splitting into smaller single-purpose helpers.`),
+        keyChanges:
+          ai?.key_changes ||
+          mergedFindings[0]?.suggestion ||
+          'Simplify nested logic cleanly into focused helper functions while keeping existing module exports untouched.',
+        compatibilityStatus: compatCheck.status
+      });
+    }
+
+    if (ai?.layman_summary) {
+      laymanPoints.push(`${file.path}: ${ai.layman_summary}`);
+    }
+
+    if (file.isPrChanged || mergedFindings.length > 0 || diffResult.hasChanges) {
+      critiques.push({
+        filePath: file.path,
+        isPrChanged: file.isPrChanged,
+        language: path.extname(file.path).replace('.', '') || 'text',
+        severity: topSev,
+        qualityScore: typeof ai?.quality_score === 'number' ? ai.quality_score : Math.max(25, 100 - mergedFindings.length * 10),
+        complexity: file.complexity,
+        issues: mergedFindings,
+        replacementExplanation:
+          ai?.replacement_explanation ||
+          (diffResult.hasChanges
+            ? 'Applies focused internal refactoring to fix flagged technical debt while preserving external signatures used by sibling modules.'
+            : 'No automatic replacement edits were needed; review the diagnostic notes or copy the AI Agent prompt on the right if you want guided refactoring.'),
+        aiAgentPrompt: ai?.agent_prompt || buildFallbackPrompt(file.path, mergedFindings, contractCtx),
+        compatibilityStatus: compatCheck.status,
+        compatibilityNote: ai?.compatibility_notes || compatCheck.note,
+        callerCount: (contractCtx.dependentCallers || []).length,
+        dependentCallers: (contractCtx.dependentCallers || []).map((c) => c.callerPath),
+        originalCode: file.safeCode,
+        refactoredCode: cleanedCode,
+        hasChanges: diffResult.hasChanges,
+        additions: diffResult.additions,
+        deletions: diffResult.deletions,
+        unifiedLines: diffResult.lines
+      });
+    }
+  }
+
+  critiques.sort((a, b) => (b.hasChanges ? 1 : 0) - (a.hasChanges ? 1 : 0));
+
+  const totalIssues = totalHigh + totalMedium + totalLow;
+  const avgComplexity = fileAnalyses.length
+    ? Number((fileAnalyses.reduce((s, f) => s + f.complexity, 0) / fileAnalyses.length).toFixed(1))
+    : 1;
+  const estimatedMinutes = Math.max(5, Math.round(totalHigh * 12 + totalMedium * 6 + totalLow * 2 + critiques.length * 4));
+  const complexityLevel =
+    totalHigh >= 3 || avgComplexity >= 12
+      ? 'High'
+      : totalMedium >= 3 || avgComplexity >= 6
+      ? 'Medium'
+      : 'Low';
+
+  const avgQualityScore = critiques.length
+    ? Math.round(critiques.reduce((s, c) => s + c.qualityScore, 0) / critiques.length)
+    : 92;
+
+  const { walkthroughOverview, reviewSummary } = buildReadableSummaryText({
+    fetched,
+    fileAnalyses,
+    walkthroughRows,
+    critiques,
+    laymanPoints,
+    totalIssues,
+    totalHigh,
+    totalMedium,
+    totalLow,
+    prMeta
+  });
+
+  return {
+    repoFullName: fetched.fullName,
+    provider,
+    branch: fetched.branch,
+    ...(prMeta
+      ? {
+          pr: {
+            number: prMeta.number,
+            title: prMeta.title,
+            headBranch: prMeta.headBranch,
+            baseBranch: prMeta.baseBranch,
+            author: prMeta.author,
+            htmlUrl: prMeta.htmlUrl,
+            fullDescription: prMeta.fullDescription
+          }
+        }
+      : {}),
+    generatedAt: new Date().toISOString(),
+    walkthrough: {
+      overview: walkthroughOverview,
+      rows: walkthroughRows.slice(0, 15)
+    },
+    effortEstimate: {
+      complexityLevel,
+      estimatedMinutes,
+      filesScanned: fileAnalyses.length,
+      filesWithDebt: critiques.length,
+      totalIssues,
+      highIssues: totalHigh,
+      mediumIssues: totalMedium,
+      lowIssues: totalLow,
+      qualityScore: avgQualityScore,
+      avgComplexity,
+      rationale: `Estimated from ${fileAnalyses.length} reviewed files (average complexity ${avgComplexity}) and ${totalIssues} findings (${totalHigh} critical/high, ${totalMedium} medium).`,
+      reviewSummary
+    },
+    critiques
+  };
+}
+
+async function runRefactorPilotPipeline(reviewId, { userKey, provider, repoId, repoUrl, repoFullName, branch, rootDir }) {
+  const updateJob = (patch) => {
+    const cur = refactorReviews.get(reviewId);
+    if (cur) refactorReviews.set(reviewId, { ...cur, ...patch });
+  };
+
+  try {
+    updateJob({ activeStage: 0, stageLabel: 'Stage 1: Fetching branch source files & running local AST/secret scan...' });
+    const fetched = await fetchRepoSourceFiles({
+      repoUrl,
+      branch: branch || 'main',
+      userKey,
+      maxFiles: 50,
+      rootDir: rootDir || '/'
+    });
+
+    if (!fetched.files || fetched.files.length === 0) {
+      throw new Error('No supported source files (.py, .js, .jsx, .ts, .tsx) were found on this branch.');
+    }
+
+    const report = await executeFourStageDebtReview({ fetched, provider, updateJob });
+
+    const saved = saveRepositoryReview({
+      userKey,
+      provider,
+      repoId,
+      repoFullName: repoFullName || fetched.fullName,
+      branch: fetched.branch,
+      status: 'completed',
+      report
+    });
+
+    updateJob({
+      status: 'completed',
+      activeStage: 4,
+      stageLabel: 'Review completed.',
+      report: saved?.report || report
+    });
+  } catch (err) {
+    console.error('[RefactorPilot Review Error]', err);
+    updateJob({
+      status: 'failed',
+      error: err.message || 'Repository review failed.'
+    });
+  }
+}
+
+async function runPullRequestReviewPipeline(reviewId, { userKey, provider, repoId, repoUrl, repoFullName, branch, prNumber, rootDir }) {
+  const updateJob = (patch) => {
+    const cur = pullRequestReviews.get(reviewId);
+    if (cur) pullRequestReviews.set(reviewId, { ...cur, ...patch });
+  };
+
+  try {
+    updateJob({ activeStage: 0, stageLabel: `Stage 1: Fetching PR #${prNumber} description, diff hunks & source files...` });
+    const { pr, changedFilePaths, patchByPath, fetched } = await fetchPullRequestDetailsAndFiles({
+      repoUrl,
+      userKey,
+      prNumber,
+      branch: branch || 'main',
+      rootDir: rootDir || '/'
+    });
+
+    if (!fetched.files || fetched.files.length === 0) {
+      throw new Error(`No supported source files were found for Pull Request #${prNumber}.`);
+    }
+
+    const report = await executeFourStageDebtReview({
+      fetched: { ...fetched, branch: branch || pr.baseBranch || fetched.branch },
+      provider,
+      prMeta: pr,
+      changedFilePaths,
+      patchByPath,
+      updateJob
+    });
+
+    const saved = savePullRequestReview({
+      userKey,
+      provider,
+      repoId,
+      repoFullName: repoFullName || fetched.fullName,
+      branch: branch || pr.baseBranch || fetched.branch,
+      prNumber: pr.number,
+      prTitle: pr.title,
+      status: 'completed',
+      report
+    });
+
+    updateJob({
+      status: 'completed',
+      activeStage: 4,
+      stageLabel: 'Pull Request review completed.',
+      report: saved?.report || report
+    });
+  } catch (err) {
+    console.error('[Pull Request Review Error]', err);
+    updateJob({
+      status: 'failed',
+      error: err.message || 'Pull Request review failed.'
+    });
+  }
+}
+
+app.get('/api/repositories/:provider/:repoId/branches', async (req, res) => {
+  try {
+    const provider = String(req.params.provider || 'github').toLowerCase();
+    const repoId = String(req.params.repoId || '');
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const queryRepoUrl = (req.query.repoUrl || '').toString().trim();
+    const queryDefaultBranch = (req.query.defaultBranch || 'main').toString().trim() || 'main';
+
+    const repos = getProviderRepositories(userKey, provider);
+    const matched = repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl));
+    const targetUrl = queryRepoUrl || matched?.url;
+    const defBranch = matched?.defaultBranch || queryDefaultBranch;
+
+    if (!targetUrl) {
+      return res.status(404).json({ error: 'Repository URL could not be resolved.' });
+    }
+
+    const branches = await fetchRepoBranches({
+      repoUrl: targetUrl,
+      userKey,
+      defaultBranch: defBranch
+    });
+
+    if (matched) {
+      updateRepositoryBranches({ userKey, provider, repoId: matched.id, branches });
+    }
+
+    res.json({
+      branches,
+      defaultBranch: defBranch,
+      selectedBranch: matched?.selectedBranch || defBranch
+    });
+  } catch (err) {
+    console.error('[Branches Lookup Error]', err);
+    res.status(500).json({ error: err.message || 'Failed to fetch repository branches.' });
+  }
+});
+
+app.get('/api/refactor-pilot/review', (req, res) => {
+  try {
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const provider = (req.query.provider || 'github').toString().trim().toLowerCase();
+    const repoId = (req.query.repoId || '').toString().trim();
+    const repoFullName = (req.query.repoFullName || '').toString().trim();
+    const branch = (req.query.branch || 'main').toString().trim() || 'main';
+
+    const saved = getRepositoryReview({ userKey, provider, repoId, repoFullName, branch });
+    if (!saved) {
+      return res.json({ found: false, review: null });
+    }
+    return res.json({ found: true, review: saved });
+  } catch (err) {
+    console.error('[Get Saved Review Error]', err);
+    return res.status(500).json({ error: 'Failed to load saved repository review.' });
+  }
+});
+
+app.post('/api/refactor-pilot/review', (req, res) => {
+  const {
+    userKey = 'default',
+    provider = 'github',
+    repoId = '',
+    repoUrl = '',
+    repoFullName = '',
+    branch = 'main',
+    rootDir = '/'
+  } = req.body || {};
+
+  if (!repoUrl) {
+    return res.status(400).json({ error: 'repoUrl is required to start repository review.' });
+  }
+
+  const reviewId = `rp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  refactorReviews.set(reviewId, {
+    reviewId,
+    status: 'in_progress',
+    activeStage: 0,
+    stageLabel: 'Initializing contract-safe repository review...',
+    report: null,
+    error: null
+  });
+
+  runRefactorPilotPipeline(reviewId, {
+    userKey,
+    provider,
+    repoId: String(repoId || repoFullName),
+    repoUrl,
+    repoFullName,
+    branch,
+    rootDir
+  });
+
+  return res.status(202).json({ reviewId, status: 'in_progress' });
+});
+
+app.get('/api/refactor-pilot/review/:reviewId', (req, res) => {
+  const job = refactorReviews.get(req.params.reviewId);
+  if (!job) {
+    return res.status(404).json({ error: 'Review job not found.' });
+  }
+  return res.json(job);
+});
+
+app.post('/api/refactor-pilot/commit', async (req, res) => {
+  try {
+    const {
+      userKey = 'default',
+      provider = 'github',
+      repoId = '',
+      repoFullName = '',
+      repoUrl = '',
+      branch = 'main',
+      filePath = '',
+      content = '',
+      commitMessage = ''
+    } = req.body || {};
+
+    if (!repoUrl || !filePath || typeof content !== 'string') {
+      return res.status(400).json({ error: 'repoUrl, filePath, and content are required.' });
+    }
+
+    const result = await commitFileToRepo({
+      repoUrl,
+      userKey,
+      branch,
+      filePath,
+      content,
+      commitMessage
+    });
+
+    // Update persisted review in SQLite to reflect committed state
+    const existingReview = getRepositoryReview({ userKey, provider, repoId, repoFullName, branch });
+    if (existingReview?.report?.critiques) {
+      const updatedCritiques = existingReview.report.critiques.map((c) =>
+        c.filePath === filePath
+          ? {
+              ...c,
+              committedSha: result.commitSha,
+              committedUrl: result.commitUrl,
+              committedAt: new Date().toISOString()
+            }
+          : c
+      );
+      saveRepositoryReview({
+        userKey,
+        provider,
+        repoId,
+        repoFullName,
+        branch,
+        status: 'completed',
+        report: { ...existingReview.report, critiques: updatedCritiques }
+      });
+    }
+
+    return res.json({ success: true, commit: result });
+  } catch (err) {
+    console.error('[RefactorPilot Commit Error]', err);
+    return res.status(500).json({ error: err.message || 'Failed to commit changes to repository.' });
+  }
+});
+
+// List pull requests / merge requests for a branch
+app.get('/api/repositories/:provider/:repoId/pull-requests', async (req, res) => {
+  try {
+    const provider = String(req.params.provider || 'github').toLowerCase();
+    const repoId = String(req.params.repoId || '');
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const queryRepoUrl = (req.query.repoUrl || '').toString().trim();
+    const branch = (req.query.branch || '').toString().trim();
+
+    const repos = getProviderRepositories(userKey, provider);
+    const matched = repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl));
+    const targetUrl = queryRepoUrl || matched?.url;
+
+    if (!targetUrl) {
+      return res.status(404).json({ error: 'Repository URL could not be resolved.' });
+    }
+
+    const pullRequests = await fetchRepoPullRequests({
+      repoUrl: targetUrl,
+      userKey,
+      branch
+    });
+
+    res.json({ branch, pullRequests });
+  } catch (err) {
+    console.error('[Pull Requests List Error]', err);
+    res.status(500).json({ error: err.message || 'Failed to fetch pull requests.' });
+  }
+});
+
+// Get cached Pull Request debt review from SQLite
+app.get('/api/refactor-pilot/pr-review', (req, res) => {
+  try {
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const provider = (req.query.provider || 'github').toString().trim().toLowerCase();
+    const repoId = (req.query.repoId || '').toString().trim();
+    const repoFullName = (req.query.repoFullName || '').toString().trim();
+    const branch = (req.query.branch || 'main').toString().trim() || 'main';
+    const prNumber = (req.query.prNumber || '').toString().trim();
+
+    if (!prNumber) {
+      return res.json({ found: false, review: null });
+    }
+
+    const saved = getPullRequestReview({ userKey, provider, repoId, repoFullName, branch, prNumber });
+    if (!saved) {
+      return res.json({ found: false, review: null });
+    }
+    return res.json({ found: true, review: saved });
+  } catch (err) {
+    console.error('[Get Saved PR Review Error]', err);
+    return res.status(500).json({ error: 'Failed to load saved pull request review.' });
+  }
+});
+
+// Start async Pull Request debt review
+app.post('/api/refactor-pilot/pr-review', (req, res) => {
+  const {
+    userKey = 'default',
+    provider = 'github',
+    repoId = '',
+    repoUrl = '',
+    repoFullName = '',
+    branch = 'main',
+    prNumber = '',
+    rootDir = '/'
+  } = req.body || {};
+
+  if (!repoUrl || !prNumber) {
+    return res.status(400).json({ error: 'repoUrl and prNumber are required to start a PR review.' });
+  }
+
+  const reviewId = `pr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  pullRequestReviews.set(reviewId, {
+    reviewId,
+    status: 'in_progress',
+    activeStage: 0,
+    stageLabel: `Initializing Pull Request #${prNumber} debt review...`,
+    report: null,
+    error: null
+  });
+
+  runPullRequestReviewPipeline(reviewId, {
+    userKey,
+    provider,
+    repoId: String(repoId || repoFullName),
+    repoUrl,
+    repoFullName,
+    branch,
+    prNumber: String(prNumber),
+    rootDir
+  });
+
+  return res.status(202).json({ reviewId, status: 'in_progress' });
+});
+
+// Poll Pull Request review status
+app.get('/api/refactor-pilot/pr-review/:reviewId', (req, res) => {
+  const job = pullRequestReviews.get(req.params.reviewId);
+  if (!job) {
+    return res.status(404).json({ error: 'Pull Request review job not found.' });
+  }
+  return res.json(job);
+});
+
+// Create an actual Pull Request / Merge Request on GitHub, GitLab, or Bitbucket
+app.post('/api/refactor-pilot/pull-request', async (req, res) => {
+  try {
+    const {
+      userKey = 'default',
+      provider = 'github',
+      repoId = '',
+      repoFullName = '',
+      repoUrl = '',
+      branch = 'main',
+      prNumber = '',
+      sourceBranch = '',
+      title = '',
+      description = '',
+      fileModifications = []
+    } = req.body || {};
+
+    if (!repoUrl) {
+      return res.status(400).json({ error: 'repoUrl is required to create a Pull Request.' });
+    }
+
+    const createdPr = await createRepoPullRequest({
+      repoUrl,
+      userKey,
+      targetBranch: branch,
+      sourceBranch,
+      title,
+      description,
+      fileModifications
+    });
+
+    if (prNumber) {
+      const existing = getPullRequestReview({ userKey, provider, repoId, repoFullName, branch, prNumber });
+      if (existing?.report) {
+        savePullRequestReview({
+          userKey,
+          provider,
+          repoId,
+          repoFullName,
+          branch,
+          prNumber,
+          prTitle: existing.prTitle,
+          status: 'completed',
+          report: {
+            ...existing.report,
+            createdPullRequest: createdPr
+          }
+        });
+      }
+    }
+
+    return res.json({ success: true, pullRequest: createdPr });
+  } catch (err) {
+    console.error('[RefactorPilot Make PR Error]', err);
+    return res.status(500).json({ error: err.message || 'Failed to create Pull Request on provider.' });
+  }
 });
 
 const server = app.listen(PORT, () => {

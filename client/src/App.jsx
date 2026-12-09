@@ -451,6 +451,11 @@ export class AuthService {
                 <RefactorPilot
                   key={`${activeRefactorRepo.provider || 'github'}-${activeRefactorRepo.id || activeRefactorRepo.fullName}`}
                   repo={activeRefactorRepo}
+                  userKey={userKey}
+                  onBack={() => {
+                    setActiveRefactorRepo(null);
+                    setCurrentView('workspaces');
+                  }}
                 />
               )}
             </main>

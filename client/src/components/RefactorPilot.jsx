@@ -1,29 +1,1601 @@
-import React from 'react';
-import { FolderGit2 } from 'lucide-react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  BarChart3,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FolderGit2,
+  GitBranch,
+  GitCommitHorizontal,
+  GitCompare,
+  GitPullRequest,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Terminal,
+  X
+} from 'lucide-react';
+
+const SUB_TABS = [
+  { id: 'repo-debt-review', label: 'Repository Debt Review', icon: FileCode2 },
+  { id: 'pr-debt-review', label: 'Pull Request Debt Review', icon: GitPullRequest },
+  { id: 'summary', label: 'Summary', icon: BarChart3 }
+];
+
+const SEVERITY_BADGE = {
+  critical: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  high: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30',
+  medium: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  low: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+  info: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30'
+};
+
+const PR_STATE_BADGE = {
+  open: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  merged: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  closed: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  declined: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+};
+
+/**
+ * Shared debugging-themed loading animation container with smooth fade-out.
+ */
+function ReviewLoadingCard({ stageLabel, isFadingOut }) {
+  return (
+    <div
+      className={`p-10 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] flex flex-col items-center justify-center text-center space-y-4 transition-opacity duration-500 ${
+        isFadingOut ? 'opacity-0' : 'opacity-100'
+      }`}
+    >
+      <div className="relative flex items-center justify-center w-16 h-16">
+        <div className="absolute inset-0 rounded-full border-2 border-blue-500/20 border-t-blue-600 dark:border-t-[#58a6ff] animate-spin" />
+        <div className="w-11 h-11 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] flex items-center justify-center shadow-xs">
+          <Terminal className="w-5 h-5 text-blue-600 dark:text-[#58a6ff] animate-pulse" />
+        </div>
+      </div>
+
+      <div className="w-56 space-y-1.5">
+        <div className="h-1.5 rounded-full bg-blue-500/20 overflow-hidden">
+          <div className="h-full w-2/3 bg-blue-600 dark:bg-[#58a6ff] rounded-full animate-pulse" />
+        </div>
+        <div className="flex justify-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-[#58a6ff] animate-bounce" style={{ animationDelay: '0ms' }} />
+          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-[#58a6ff] animate-bounce" style={{ animationDelay: '150ms' }} />
+          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-[#58a6ff] animate-bounce" style={{ animationDelay: '300ms' }} />
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-[#24292f] dark:text-white font-sans">
+          Review in progress...
+        </p>
+        <p className="text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+          {stageLabel}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Shared 4-Section Debt Review Report Renderer used by both Repository Debt Review
+ * and Pull Request Debt Review, accepting a configurable Unified Diff footer slot.
+ */
+function DebtReviewReportView({
+  report,
+  selectedCritiqueIdx,
+  onSelectCritiqueIdx,
+  activeCritique,
+  renderDiffFooter
+}) {
+  const [promptExpanded, setPromptExpanded] = useState(true);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+
+  const critiques = report?.critiques || [];
+
+  const deletedLineSet = useMemo(() => {
+    const s = new Set();
+    if (!activeCritique) return s;
+    for (const u of activeCritique.unifiedLines || []) {
+      if (u.type === 'del' && u.oldLine) s.add(u.oldLine);
+    }
+    for (const f of activeCritique.issues || []) {
+      if (f.line) s.add(Number(f.line));
+    }
+    return s;
+  }, [activeCritique]);
+
+  const addedLineSet = useMemo(() => {
+    const s = new Set();
+    if (!activeCritique) return s;
+    for (const u of activeCritique.unifiedLines || []) {
+      if (u.type === 'add' && u.newLine) s.add(u.newLine);
+    }
+    return s;
+  }, [activeCritique]);
+
+  const handleCopyPrompt = () => {
+    if (!activeCritique?.aiAgentPrompt) return;
+    navigator.clipboard.writeText(activeCritique.aiAgentPrompt);
+    setCopiedPrompt(true);
+    setTimeout(() => setCopiedPrompt(false), 2000);
+  };
+
+  return (
+    <div className="space-y-6 animate-fadeIn">
+      {/* 1. WalkThrough Section (Tabular Reference Style) */}
+      <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden">
+        <div className="p-5 border-b border-[#d0d7de] dark:border-[#30363d] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base sm:text-lg font-bold text-[#24292f] dark:text-white font-sans">
+              Walkthrough
+            </h2>
+            {report.pr && (
+              <span className="text-xs font-mono px-2.5 py-0.5 rounded-md bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40">
+                PR #{report.pr.number}: {report.pr.headBranch} → {report.pr.baseBranch}
+              </span>
+            )}
+          </div>
+          <p className="text-xs sm:text-sm text-[#57606a] dark:text-[#c9d1d9] leading-relaxed font-sans">
+            {report.walkthrough?.overview}
+          </p>
+        </div>
+
+        <div className="p-5 space-y-3">
+          <h3 className="text-sm font-bold text-[#24292f] dark:text-white font-sans">
+            Changes
+          </h3>
+
+          <div className="overflow-x-auto rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117]">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-[#f6f8fa] dark:bg-[#161b22] border-b border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-[#c9d1d9] font-semibold">
+                  <th className="py-2.5 px-4 w-56 border-r border-[#d0d7de] dark:border-[#30363d]">
+                    Cohort / File(s)
+                  </th>
+                  <th className="py-2.5 px-4 border-r border-[#d0d7de] dark:border-[#30363d]">
+                    Summary & Priority Changes
+                  </th>
+                  <th className="py-2.5 px-4 w-44">
+                    Severity / Compatibility
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#d0d7de] dark:divide-[#30363d]">
+                {(report.walkthrough?.rows || []).length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="py-4 px-4 text-center text-[#57606a] dark:text-[#8b949e] font-mono">
+                      No issues or risky files flagged on branch {report.branch}.
+                    </td>
+                  </tr>
+                ) : (
+                  report.walkthrough.rows.map((row) => (
+                    <tr key={row.filePath} className="align-top hover:bg-[#f6f8fa]/70 dark:hover:bg-[#161b22]/50 transition-colors">
+                      <td className="py-3 px-4 border-r border-[#d0d7de] dark:border-[#30363d]">
+                        <div className="font-semibold text-[#24292f] dark:text-white font-sans mb-1.5 flex items-center gap-1.5 flex-wrap">
+                          <span>{row.cohort}</span>
+                          {row.isPrChanged && (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30">
+                              PR File
+                            </span>
+                          )}
+                        </div>
+                        <code className="inline-block px-2 py-0.5 rounded bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] font-mono text-[11px] text-[#24292f] dark:text-[#c9d1d9] break-all">
+                          {row.filePath}
+                        </code>
+                      </td>
+                      <td className="py-3 px-4 border-r border-[#d0d7de] dark:border-[#30363d] space-y-1.5 text-[#24292f] dark:text-[#c9d1d9] leading-relaxed">
+                        <p>{row.summary}</p>
+                        {row.keyChanges && (
+                          <p className="text-[11px] text-[#57606a] dark:text-[#8b949e]">
+                            <strong className="text-[#24292f] dark:text-slate-300">Key Change:</strong> {row.keyChanges}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 space-y-1.5">
+                        <span
+                          className={`inline-block text-[10px] font-mono uppercase px-2 py-0.5 rounded border ${
+                            SEVERITY_BADGE[String(row.severity || 'low').toLowerCase()] || SEVERITY_BADGE.low
+                          }`}
+                        >
+                          {row.severity} ({row.issueCount})
+                        </span>
+                        <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                          <ShieldCheck className="w-3 h-3 shrink-0" />
+                          <span>{row.compatibilityStatus}</span>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Estimated Code Review Effort + Review Summary */}
+      <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h2 className="text-base sm:text-lg font-bold text-[#24292f] dark:text-white font-sans">
+            Estimated Code Review Effort
+          </h2>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-[#c9d1d9]">
+              <Clock className="w-3.5 h-3.5 text-blue-600 dark:text-[#58a6ff]" />
+              <span>~{report.effortEstimate?.estimatedMinutes || 5} min review</span>
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-[#c9d1d9]">
+              Complexity: <strong>{report.effortEstimate?.complexityLevel || 'Low'}</strong>
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-[#c9d1d9]">
+              Health Score: <strong>{report.effortEstimate?.qualityScore ?? 0}/100</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+          <div className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+            <div className="text-[#57606a] dark:text-[#8b949e]">Files Scanned</div>
+            <div className="text-base font-bold text-[#24292f] dark:text-white mt-0.5">
+              {report.effortEstimate?.filesScanned ?? 0}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+            <div className="text-[#57606a] dark:text-[#8b949e]">Critical / High</div>
+            <div className="text-base font-bold text-red-600 dark:text-red-400 mt-0.5">
+              {report.effortEstimate?.highIssues ?? 0}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+            <div className="text-[#57606a] dark:text-[#8b949e]">Medium Issues</div>
+            <div className="text-base font-bold text-amber-600 dark:text-amber-400 mt-0.5">
+              {report.effortEstimate?.mediumIssues ?? 0}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d]">
+            <div className="text-[#57606a] dark:text-[#8b949e]">Low / Info</div>
+            <div className="text-base font-bold text-sky-600 dark:text-sky-400 mt-0.5">
+              {report.effortEstimate?.lowIssues ?? 0}
+            </div>
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-[#d0d7de] dark:border-[#30363d] space-y-1.5">
+          <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[#57606a] dark:text-[#8b949e]">
+            Review Summary
+          </h3>
+          <p className="text-xs sm:text-sm text-[#24292f] dark:text-[#c9d1d9] leading-relaxed font-sans">
+            {report.effortEstimate?.reviewSummary}
+          </p>
+        </div>
+      </section>
+
+      {/* Flagged Files Strip + Section 3 Actual Critique & Section 4 Unified Diff */}
+      {critiques.length === 0 ? (
+        <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] p-6 text-center space-y-2">
+          <CheckCircle2 className="w-6 h-6 text-emerald-600 dark:text-emerald-400 mx-auto" />
+          <h3 className="text-sm font-bold text-[#24292f] dark:text-white font-sans">
+            Clean Review — No Technical Debt Files Flagged
+          </h3>
+          <p className="text-xs text-[#57606a] dark:text-[#8b949e] font-sans">
+            No vulnerabilities, exposed secrets, or high-complexity debt files were detected on branch {report.branch}.
+          </p>
+        </section>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e] mr-1">
+              Flagged Files ({critiques.length}):
+            </span>
+            {critiques.map((item, idx) => (
+              <button
+                key={item.filePath}
+                type="button"
+                onClick={() => onSelectCritiqueIdx(idx)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono border transition-colors inline-flex items-center gap-1.5 ${
+                  idx === selectedCritiqueIdx
+                    ? 'bg-blue-50 dark:bg-blue-900/30 border-blue-400 dark:border-blue-600 text-blue-700 dark:text-blue-300 font-semibold'
+                    : 'bg-[#f6f8fa] dark:bg-[#161b22] border-[#d0d7de] dark:border-[#30363d] text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-white'
+                }`}
+              >
+                <span>{item.filePath}</span>
+                {item.isPrChanged && (
+                  <span className="text-[9px] px-1 rounded bg-violet-500/20 text-violet-700 dark:text-violet-300">
+                    PR
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          {/* 3. Actual Critique Section */}
+          {activeCritique && (
+            <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
+                      Actual Critique
+                    </h2>
+                    <code className="px-2 py-0.5 rounded bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-blue-600 dark:text-[#58a6ff]">
+                      {activeCritique.filePath}
+                    </code>
+                    <span
+                      className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded border ${
+                        SEVERITY_BADGE[String(activeCritique.severity || 'low').toLowerCase()] || SEVERITY_BADGE.low
+                      }`}
+                    >
+                      {activeCritique.severity}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#57606a] dark:text-[#8b949e] font-mono flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>{activeCritique.compatibilityNote}</span>
+                  </p>
+                </div>
+
+                <div className="text-xs font-mono text-[#57606a] dark:text-[#8b949e] shrink-0">
+                  Quality Score: <strong className="text-[#24292f] dark:text-white">{activeCritique.qualityScore}/100</strong>
+                </div>
+              </div>
+
+              {/* Left Column = Debt Code (- red) + Issue Explanation & Text Suggestions | Right Column = Replacement Code (+ green) + Explanation & Prompt for AI Agents */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[#d0d7de] dark:divide-[#30363d] bg-white dark:bg-[#0d1117]">
+                <div className="flex flex-col min-w-0">
+                  <div className="px-4 py-2 bg-[#f6f8fa] dark:bg-[#161b22]/70 border-b border-[#d0d7de] dark:border-[#30363d] flex items-center justify-between text-xs font-mono">
+                    <span className="text-red-700 dark:text-red-400 font-semibold">
+                      - Technical Debt Code & Diagnostics
+                    </span>
+                    <span className="text-[#57606a] dark:text-[#8b949e]">
+                      {activeCritique.issues?.length || 0} issue(s)
+                    </span>
+                  </div>
+
+                  <div className="max-h-80 overflow-auto font-mono text-xs leading-relaxed py-2 border-b border-[#d0d7de] dark:border-[#30363d]">
+                    {activeCritique.originalCode.split(/\r\n|\r|\n/).map((line, idx) => {
+                      const lineNum = idx + 1;
+                      const isFlagged = deletedLineSet.has(lineNum);
+                      return (
+                        <div
+                          key={idx}
+                          className={`flex items-start px-3 py-0.5 ${
+                            isFlagged
+                              ? 'bg-[#ffebe9] dark:bg-[#f851494d] border-l-2 border-red-600 text-red-900 dark:text-red-200'
+                              : 'text-[#24292f] dark:text-[#c9d1d9]'
+                          }`}
+                        >
+                          <span className="w-8 shrink-0 text-right pr-2 text-slate-400 dark:text-slate-600 select-none text-[11px]">
+                            {lineNum}
+                          </span>
+                          <span className="w-4 shrink-0 select-none font-bold text-red-600 dark:text-red-400">
+                            {isFlagged ? '-' : ' '}
+                          </span>
+                          <pre className="whitespace-pre font-mono flex-1">{line}</pre>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="p-4 space-y-2.5 bg-[#f6f8fa]/60 dark:bg-[#161b22]/40 flex-1">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-[#57606a] dark:text-[#8b949e] font-semibold">
+                      Detected Issues, Explanations & Suggestions
+                    </div>
+                    {(activeCritique.issues || []).length === 0 ? (
+                      <p className="text-xs text-[#57606a] dark:text-[#8b949e]">
+                        No file-level issues reported.
+                      </p>
+                    ) : (
+                      activeCritique.issues.map((issue, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#24292f] dark:text-white flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              <span>{issue.title}</span>
+                            </span>
+                            <span className="text-[10px] font-mono text-[#57606a] dark:text-[#8b949e] shrink-0">
+                              {issue.line ? `Line ${issue.line}` : 'File'} • {issue.category}
+                            </span>
+                          </div>
+                          {issue.detail && (
+                            <p className="text-[#57606a] dark:text-[#c9d1d9] leading-relaxed">
+                              {issue.detail}
+                            </p>
+                          )}
+                          {issue.suggestion && (
+                            <p className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 pt-0.5">
+                              Suggestion: {issue.suggestion}
+                            </p>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col min-w-0">
+                  <div className="px-4 py-2 bg-[#f6f8fa] dark:bg-[#161b22]/70 border-b border-[#d0d7de] dark:border-[#30363d] flex items-center justify-between text-xs font-mono">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                      + Suggested Replacement & AI Agent Prompt
+                    </span>
+                    <span className="text-[#57606a] dark:text-[#8b949e]">
+                      +{activeCritique.additions || 0} / -{activeCritique.deletions || 0}
+                    </span>
+                  </div>
+
+                  <div className="max-h-80 overflow-auto font-mono text-xs leading-relaxed py-2 border-b border-[#d0d7de] dark:border-[#30363d]">
+                    {activeCritique.refactoredCode.split(/\r\n|\r|\n/).map((line, idx) => {
+                      const lineNum = idx + 1;
+                      const isAdded = addedLineSet.has(lineNum);
+                      return (
+                        <div
+                          key={idx}
+                          className={`flex items-start px-3 py-0.5 ${
+                            isAdded
+                              ? 'bg-[#e6ffec] dark:bg-[#3fb9504d] border-l-2 border-green-600 text-green-950 dark:text-green-200'
+                              : 'text-[#24292f] dark:text-[#c9d1d9]'
+                          }`}
+                        >
+                          <span className="w-8 shrink-0 text-right pr-2 text-slate-400 dark:text-slate-600 select-none text-[11px]">
+                            {lineNum}
+                          </span>
+                          <span className="w-4 shrink-0 select-none font-bold text-green-600 dark:text-green-400">
+                            {isAdded ? '+' : ' '}
+                          </span>
+                          <pre className="whitespace-pre font-mono flex-1">{line}</pre>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="p-4 space-y-3 bg-[#f6f8fa]/60 dark:bg-[#161b22]/40 flex-1">
+                    <div className="p-3 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs space-y-1">
+                      <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-700 dark:text-emerald-400 font-semibold">
+                        Replacement Summary
+                      </div>
+                      <p className="text-[#24292f] dark:text-[#c9d1d9] leading-relaxed">
+                        {activeCritique.replacementExplanation}
+                      </p>
+                    </div>
+
+                    <div className="rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden">
+                      <div className="px-3.5 py-2.5 bg-[#f6f8fa] dark:bg-[#161b22] border-b border-[#d0d7de] dark:border-[#30363d] flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPromptExpanded((p) => !p)}
+                          className="inline-flex items-center gap-2 text-xs font-semibold text-[#24292f] dark:text-white font-sans"
+                        >
+                          {promptExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-[#57606a] dark:text-[#8b949e]" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-[#57606a] dark:text-[#8b949e]" />
+                          )}
+                          <Bot className="w-3.5 h-3.5 text-blue-600 dark:text-[#58a6ff]" />
+                          <span>Prompt for AI Agents</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleCopyPrompt}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-[11px] font-mono text-[#24292f] dark:text-[#c9d1d9] transition-colors"
+                        >
+                          {copiedPrompt ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Copy Prompt</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {promptExpanded && (
+                        <pre className="p-3.5 text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] whitespace-pre-wrap leading-relaxed">
+                          {activeCritique.aiAgentPrompt}
+                        </pre>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* 4. Unified Diff (Line-by-Line / Inline Diff) + Action Footer Slot */}
+          {activeCritique && (
+            <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <GitCompare className="w-4 h-4 text-blue-600 dark:text-[#58a6ff]" />
+                  <h2 className="text-sm sm:text-base font-bold text-[#24292f] dark:text-white font-sans">
+                    Unified Diff (Line-by-Line Suggested Change)
+                  </h2>
+                  <code className="text-[11px] font-mono px-2 py-0.5 rounded bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#57606a] dark:text-[#8b949e]">
+                    {activeCritique.filePath}
+                  </code>
+                </div>
+
+                <div className="text-xs font-mono flex items-center gap-2">
+                  <span className="text-emerald-700 dark:text-emerald-400">+{activeCritique.additions || 0}</span>
+                  <span className="text-red-700 dark:text-red-400">-{activeCritique.deletions || 0}</span>
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-[#0d1117] font-mono text-xs leading-relaxed overflow-x-auto max-h-[28rem]">
+                {!activeCritique.hasChanges ? (
+                  <div className="p-5 text-center text-[#57606a] dark:text-[#8b949e]">
+                    No diff changes generated for {activeCritique.filePath} (static findings only).
+                  </div>
+                ) : (
+                  (activeCritique.unifiedLines || []).map((entry, idx) => {
+                    if (entry.type === 'hunk') {
+                      return (
+                        <div
+                          key={idx}
+                          className="px-4 py-1 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-[#58a6ff] border-y border-[#d0d7de] dark:border-[#30363d] text-[11px] select-none"
+                        >
+                          {entry.content}
+                        </div>
+                      );
+                    }
+
+                    const rowClass =
+                      entry.type === 'del'
+                        ? 'bg-[#ffebe9] dark:bg-[#f851494d] text-red-900 dark:text-red-200 border-l-2 border-red-600'
+                        : entry.type === 'add'
+                        ? 'bg-[#e6ffec] dark:bg-[#3fb9504d] text-green-950 dark:text-green-200 border-l-2 border-green-600'
+                        : 'text-[#24292f] dark:text-[#c9d1d9]';
+
+                    const marker = entry.type === 'del' ? '-' : entry.type === 'add' ? '+' : ' ';
+
+                    return (
+                      <div key={idx} className={`flex items-start px-3 py-0.5 ${rowClass}`}>
+                        <span className="w-9 shrink-0 text-right pr-2 text-slate-400 dark:text-slate-600 select-none text-[11px]">
+                          {entry.oldLine ?? ''}
+                        </span>
+                        <span className="w-9 shrink-0 text-right pr-2 text-slate-400 dark:text-slate-600 select-none text-[11px]">
+                          {entry.newLine ?? ''}
+                        </span>
+                        <span className="w-5 shrink-0 select-none font-bold text-center">
+                          {marker}
+                        </span>
+                        <pre className="whitespace-pre font-mono flex-1">{entry.content}</pre>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {renderDiffFooter && renderDiffFooter(activeCritique)}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
 
 /**
  * RefactorPilot: Dedicated per-repository refactoring space.
- * Accessible from repository cards ("Inspect") and configuration modal
- * ("Launch Technical Debt Inspection"); intentionally omitted from Sidebar.
  */
-export default function RefactorPilot({ repo }) {
+export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
+  const [activeTab, setActiveTab] = useState('repo-debt-review');
+
+  const repoProvider = repo?.provider || 'github';
+  const repoId = String(repo?.id || repo?.fullName || '');
   const repoTitle = repo?.fullName || repo?.name || 'RefactorPilot';
+  const defaultBranch = repo?.selectedBranch || repo?.activeBranch || repo?.defaultBranch || 'main';
+
+  // Shared live branch list
+  const [branches, setBranches] = useState(() => {
+    const initial = Array.isArray(repo?.branches) && repo.branches.length ? repo.branches : [defaultBranch];
+    return Array.from(new Set([defaultBranch, ...initial].filter(Boolean)));
+  });
+  const [isLoadingBranches, setIsLoadingBranches] = useState(false);
+
+  // ==================== TAB 1: REPOSITORY DEBT REVIEW STATE ====================
+  const [selectedBranch, setSelectedBranch] = useState(defaultBranch);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [isFadingOut, setIsFadingOut] = useState(false);
+  const [reviewStageLabel, setReviewStageLabel] = useState('Initializing static & AST scan...');
+  const [reviewError, setReviewError] = useState(null);
+  const [report, setReport] = useState(null);
+  const [selectedCritiqueIdx, setSelectedCritiqueIdx] = useState(0);
+
+  // Repo Commit Changes popover state
+  const [commitPopoverOpen, setCommitPopoverOpen] = useState(false);
+  const [commitTitle, setCommitTitle] = useState('');
+  const [commitDescription, setCommitDescription] = useState('');
+  const [isCommitting, setIsCommitting] = useState(false);
+  const [commitFeedback, setCommitFeedback] = useState(null);
+
+  // ==================== TAB 2: PULL REQUEST DEBT REVIEW STATE ====================
+  const [prBranch, setPrBranch] = useState(defaultBranch);
+  const [pullRequests, setPullRequests] = useState([]);
+  const [isLoadingPrs, setIsLoadingPrs] = useState(false);
+  const [prListError, setPrListError] = useState(null);
+  const [activePr, setActivePr] = useState(null);
+
+  const [isPrReviewing, setIsPrReviewing] = useState(false);
+  const [isPrFadingOut, setIsPrFadingOut] = useState(false);
+  const [prStageLabel, setPrStageLabel] = useState('Initializing Pull Request review...');
+  const [prReviewError, setPrReviewError] = useState(null);
+  const [prReport, setPrReport] = useState(null);
+  const [prCritiqueIdx, setPrCritiqueIdx] = useState(0);
+
+  // Apply changes / Continue without applying + Make Pull Request composer state
+  const [prFileDecisions, setPrFileDecisions] = useState({}); // { [filePath]: { status: 'applied' | 'skipped', content?: string } }
+  const [prInputTitle, setPrInputTitle] = useState('');
+  const [prInputContext, setPrInputContext] = useState('');
+  const [isCreatingPr, setIsCreatingPr] = useState(false);
+  const [makePrFeedback, setMakePrFeedback] = useState(null);
+
+  const repoPollAbortRef = useRef(false);
+  const prPollAbortRef = useRef(false);
+  const prMessageInputRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      repoPollAbortRef.current = true;
+      prPollAbortRef.current = true;
+    };
+  }, []);
+
+  // Load all branches for this repository
+  const loadBranches = useCallback(async () => {
+    if (!repo?.url) return;
+    setIsLoadingBranches(true);
+    try {
+      const qs = new URLSearchParams({
+        userKey,
+        repoUrl: repo.url,
+        defaultBranch: repo.defaultBranch || defaultBranch
+      });
+      const res = await fetch(
+        `/api/repositories/${encodeURIComponent(repoProvider)}/${encodeURIComponent(repoId)}/branches?${qs.toString()}`
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.branches) && data.branches.length > 0) {
+        setBranches(data.branches);
+        setSelectedBranch((prev) => (data.branches.includes(prev) ? prev : data.branches[0]));
+        setPrBranch((prev) => (data.branches.includes(prev) ? prev : data.branches[0]));
+      }
+    } catch (err) {
+      console.warn('[RefactorPilot Branches Warning]', err.message);
+    } finally {
+      setIsLoadingBranches(false);
+    }
+  }, [repo?.url, repo?.defaultBranch, repoProvider, repoId, userKey, defaultBranch]);
+
+  useEffect(() => {
+    loadBranches();
+  }, [loadBranches]);
+
+  // -------------------- TAB 1: REPO DEBT REVIEW LOGIC --------------------
+  // Reports in Repository Debt Review are generated freshly only when the user clicks "Begin Review"
+  const activeRepoCritique = (report?.critiques || [])[selectedCritiqueIdx] || (report?.critiques || [])[0] || null;
+
+  useEffect(() => {
+    if (activeRepoCritique) {
+      setCommitTitle(`Refactor ${activeRepoCritique.filePath} to resolve technical debt`);
+      setCommitDescription('');
+      setCommitPopoverOpen(false);
+      setCommitFeedback(null);
+    }
+  }, [activeRepoCritique?.filePath]);
+
+  const handleBeginRepoReview = async () => {
+    if (!repo?.url || isReviewing) return;
+    repoPollAbortRef.current = true;
+    await new Promise((r) => setTimeout(r, 0));
+    repoPollAbortRef.current = false;
+
+    setReviewError(null);
+    setCommitFeedback(null);
+    setCommitPopoverOpen(false);
+    setIsFadingOut(false);
+    setIsReviewing(true);
+    setReviewStageLabel('Stage 1: Fetching branch source files & running local AST/secret scan...');
+
+    try {
+      const startRes = await fetch('/api/refactor-pilot/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userKey,
+          provider: repoProvider,
+          repoId,
+          repoUrl: repo.url,
+          repoFullName: repoTitle,
+          branch: selectedBranch,
+          rootDir: repo.rootDir || '/'
+        })
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.reviewId) {
+        throw new Error(startData.error || 'Failed to initiate repository review.');
+      }
+
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        if (repoPollAbortRef.current) return;
+        await new Promise((r) => setTimeout(r, 900));
+        if (repoPollAbortRef.current) return;
+
+        const pollRes = await fetch(`/api/refactor-pilot/review/${encodeURIComponent(startData.reviewId)}`);
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) throw new Error(pollData.error || 'Failed to check review progress.');
+        if (pollData.stageLabel) setReviewStageLabel(pollData.stageLabel);
+
+        if (pollData.status === 'completed') {
+          setIsFadingOut(true);
+          await new Promise((r) => setTimeout(r, 380));
+          if (repoPollAbortRef.current) return;
+          setReport(pollData.report || null);
+          setSelectedCritiqueIdx(0);
+          setIsFadingOut(false);
+          setIsReviewing(false);
+          return;
+        }
+        if (pollData.status === 'failed') {
+          throw new Error(pollData.error || 'Repository review failed.');
+        }
+      }
+      throw new Error('Review timed out waiting for completion.');
+    } catch (err) {
+      if (!repoPollAbortRef.current) {
+        setIsFadingOut(false);
+        setIsReviewing(false);
+        setReviewError(err.message || 'Failed to complete repository debt review.');
+      }
+    }
+  };
+
+  const handleCommitRepoChanges = async () => {
+    if (!activeRepoCritique || !repo?.url || isCommitting) return;
+    setIsCommitting(true);
+    setCommitFeedback(null);
+    try {
+      const fullMessage = commitDescription.trim()
+        ? `${commitTitle.trim() || `Refactor ${activeRepoCritique.filePath}`}\n\n${commitDescription.trim()}`
+        : commitTitle.trim() || `Refactor ${activeRepoCritique.filePath}`;
+
+      const res = await fetch('/api/refactor-pilot/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userKey,
+          provider: repoProvider,
+          repoId,
+          repoFullName: repoTitle,
+          repoUrl: repo.url,
+          branch: report?.branch || selectedBranch,
+          filePath: activeRepoCritique.filePath,
+          content: activeRepoCritique.refactoredCode,
+          commitMessage: fullMessage
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to commit changes to repository.');
+
+      setReport((prev) => {
+        if (!prev?.critiques) return prev;
+        return {
+          ...prev,
+          critiques: prev.critiques.map((c, idx) =>
+            idx === selectedCritiqueIdx
+              ? { ...c, committedSha: data.commit?.commitSha, committedUrl: data.commit?.commitUrl }
+              : c
+          )
+        };
+      });
+      setCommitPopoverOpen(false);
+      setCommitFeedback({
+        type: 'success',
+        message: `Committed ${activeRepoCritique.filePath} to branch "${report?.branch || selectedBranch}".`,
+        commitSha: data.commit?.commitSha,
+        commitUrl: data.commit?.commitUrl
+      });
+    } catch (err) {
+      setCommitFeedback({ type: 'error', message: err.message || 'Commit failed.' });
+    } finally {
+      setIsCommitting(false);
+    }
+  };
+
+  // -------------------- TAB 2: PULL REQUEST DEBT REVIEW LOGIC --------------------
+  const loadPullRequestsForBranch = useCallback(
+    async (branchName) => {
+      if (!repo?.url || !branchName) return;
+      setIsLoadingPrs(true);
+      setPrListError(null);
+      try {
+        const qs = new URLSearchParams({
+          userKey,
+          repoUrl: repo.url,
+          branch: branchName
+        });
+        const res = await fetch(
+          `/api/repositories/${encodeURIComponent(repoProvider)}/${encodeURIComponent(repoId)}/pull-requests?${qs.toString()}`
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load pull requests for this branch.');
+        }
+        setPullRequests(Array.isArray(data.pullRequests) ? data.pullRequests : []);
+      } catch (err) {
+        setPullRequests([]);
+        setPrListError(err.message || 'Could not load pull requests.');
+      } finally {
+        setIsLoadingPrs(false);
+      }
+    },
+    [repo?.url, repoProvider, repoId, userKey]
+  );
+
+  useEffect(() => {
+    if (activeTab === 'pr-debt-review') {
+      loadPullRequestsForBranch(prBranch);
+    }
+  }, [activeTab, prBranch, loadPullRequestsForBranch]);
+
+  const loadSavedPrReview = useCallback(
+    async (prItem) => {
+      if (!repoId || !prItem?.number) return;
+      setActivePr(prItem);
+      setPrReviewError(null);
+      setPrFileDecisions({});
+      setMakePrFeedback(null);
+      setPrInputTitle(`RefactorPilot: Technical Debt Fixes for PR #${prItem.number}`);
+      setPrInputContext(
+        `Follow-up refactoring addressing technical debt identified during PR #${prItem.number} ("${prItem.title}") review.`
+      );
+      try {
+        const qs = new URLSearchParams({
+          userKey,
+          provider: repoProvider,
+          repoId,
+          repoFullName: repoTitle,
+          branch: prBranch,
+          prNumber: prItem.number
+        });
+        const res = await fetch(`/api/refactor-pilot/pr-review?${qs.toString()}`);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.found && data.review?.report) {
+          setPrReport(data.review.report);
+          setPrCritiqueIdx(0);
+        } else {
+          setPrReport(null);
+        }
+      } catch (err) {
+        console.warn('[Load Saved PR Review Warning]', err.message);
+      }
+    },
+    [userKey, repoProvider, repoId, repoTitle, prBranch]
+  );
+
+  const handleBeginPrReview = async (prItem) => {
+    if (!repo?.url || !prItem?.number || isPrReviewing) return;
+
+    prPollAbortRef.current = true;
+    await new Promise((r) => setTimeout(r, 0));
+    prPollAbortRef.current = false;
+
+    setActivePr(prItem);
+    setPrReviewError(null);
+    setPrFileDecisions({});
+    setMakePrFeedback(null);
+    setPrInputTitle(`RefactorPilot: Technical Debt Fixes for PR #${prItem.number}`);
+    setPrInputContext(
+      `Fixes contract-preserving technical debt findings from PR #${prItem.number} ("${prItem.title}").`
+    );
+    setIsPrFadingOut(false);
+    setIsPrReviewing(true);
+    setPrStageLabel(`Stage 1: Fetching PR #${prItem.number} description, diff hunks & source files...`);
+
+    try {
+      const startRes = await fetch('/api/refactor-pilot/pr-review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userKey,
+          provider: repoProvider,
+          repoId,
+          repoUrl: repo.url,
+          repoFullName: repoTitle,
+          branch: prBranch,
+          prNumber: prItem.number,
+          rootDir: repo.rootDir || '/'
+        })
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.reviewId) {
+        throw new Error(startData.error || 'Failed to initiate pull request review.');
+      }
+
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        if (prPollAbortRef.current) return;
+        await new Promise((r) => setTimeout(r, 900));
+        if (prPollAbortRef.current) return;
+
+        const pollRes = await fetch(`/api/refactor-pilot/pr-review/${encodeURIComponent(startData.reviewId)}`);
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) throw new Error(pollData.error || 'Failed to check pull request review status.');
+        if (pollData.stageLabel) setPrStageLabel(pollData.stageLabel);
+
+        if (pollData.status === 'completed') {
+          setIsPrFadingOut(true);
+          await new Promise((r) => setTimeout(r, 380));
+          if (prPollAbortRef.current) return;
+          setPrReport(pollData.report || null);
+          setPrCritiqueIdx(0);
+          setIsPrFadingOut(false);
+          setIsPrReviewing(false);
+          return;
+        }
+        if (pollData.status === 'failed') {
+          throw new Error(pollData.error || 'Pull request review failed.');
+        }
+      }
+      throw new Error('Pull request review timed out waiting for completion.');
+    } catch (err) {
+      if (!prPollAbortRef.current) {
+        setIsPrFadingOut(false);
+        setIsPrReviewing(false);
+        setPrReviewError(err.message || 'Failed to complete pull request debt review.');
+      }
+    }
+  };
+
+  const activePrCritique = (prReport?.critiques || [])[prCritiqueIdx] || (prReport?.critiques || [])[0] || null;
+
+  const focusPrMessageInput = () => {
+    setTimeout(() => {
+      if (prMessageInputRef.current) {
+        prMessageInputRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        prMessageInputRef.current.focus();
+      }
+    }, 50);
+  };
+
+  const handleApplyPrChange = (critiqueItem) => {
+    if (!critiqueItem) return;
+    setPrFileDecisions((prev) => ({
+      ...prev,
+      [critiqueItem.filePath]: { status: 'applied', content: critiqueItem.refactoredCode }
+    }));
+    setMakePrFeedback(null);
+    focusPrMessageInput();
+  };
+
+  const handleContinueWithoutApplying = (critiqueItem) => {
+    if (!critiqueItem) return;
+    setPrFileDecisions((prev) => ({
+      ...prev,
+      [critiqueItem.filePath]: { status: 'skipped' }
+    }));
+    setMakePrFeedback(null);
+    focusPrMessageInput();
+  };
+
+  const appliedFilesList = useMemo(() => {
+    return Object.entries(prFileDecisions)
+      .filter(([, v]) => v?.status === 'applied' && typeof v.content === 'string')
+      .map(([filePath, v]) => ({ filePath, content: v.content }));
+  }, [prFileDecisions]);
+
+  const handleMakePullRequest = async () => {
+    if (!repo?.url || isCreatingPr) return;
+    setIsCreatingPr(true);
+    setMakePrFeedback(null);
+    try {
+      const res = await fetch('/api/refactor-pilot/pull-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userKey,
+          provider: repoProvider,
+          repoId,
+          repoFullName: repoTitle,
+          repoUrl: repo.url,
+          branch: prBranch,
+          prNumber: activePr?.number || '',
+          sourceBranch: activePr?.headBranch || '',
+          title: prInputTitle.trim() || `RefactorPilot Fixes for Branch ${prBranch}`,
+          description: prInputContext.trim(),
+          fileModifications: appliedFilesList
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to create Pull Request.');
+      }
+      setMakePrFeedback({
+        type: 'success',
+        message: `Pull Request #${data.pullRequest?.prNumber || ''} created targeting "${data.pullRequest?.baseBranch || prBranch}" (${data.pullRequest?.commitCount ?? 0} applied file commit(s)).`,
+        prUrl: data.pullRequest?.prUrl,
+        prNumber: data.pullRequest?.prNumber
+      });
+    } catch (err) {
+      setMakePrFeedback({
+        type: 'error',
+        message: err.message || 'Pull Request creation failed.'
+      });
+    } finally {
+      setIsCreatingPr(false);
+    }
+  };
 
   return (
     <div className="flex-1 min-h-[calc(100vh-65px)] bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] p-4 sm:p-6 lg:p-8 overflow-y-auto transition-colors duration-200">
       <div className="max-w-7xl mx-auto space-y-6">
-        {/* Page Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-[#d0d7de] dark:border-[#30363d] pb-6">
-          <div>
-            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40 mb-2">
-              <FolderGit2 className="w-3.5 h-3.5" />
-              <span>Refactoring Space</span>
+        {/* Header + Sub-Navigation Block */}
+        <div className="border-b border-[#d0d7de] dark:border-[#30363d]">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5">
+            <div>
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40 mb-2">
+                <FolderGit2 className="w-3.5 h-3.5" />
+                <span>Refactoring Space</span>
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-[#24292f] dark:text-white tracking-tight font-sans">
+                {repoTitle}
+              </h1>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#24292f] dark:text-white tracking-tight font-sans">
-              {repoTitle}
-            </h1>
+
+            {onBack && (
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono font-medium text-[#24292f] dark:text-slate-200 transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Workspaces</span>
+                </button>
+              </div>
+            )}
           </div>
+
+          <nav
+            role="tablist"
+            aria-label="Refactoring Space Sections"
+            className="flex items-center gap-6 overflow-x-auto -mb-px"
+          >
+            {SUB_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  id={`tab-${tab.id}`}
+                  role="tab"
+                  type="button"
+                  aria-selected={isActive}
+                  aria-controls={`panel-${tab.id}`}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative inline-flex items-center gap-2 pb-3 pt-1 text-xs sm:text-sm font-sans whitespace-nowrap transition-colors ${
+                    isActive
+                      ? 'text-blue-600 dark:text-[#58a6ff] font-semibold'
+                      : 'text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-[#c9d1d9] font-medium'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{tab.label}</span>
+                  {isActive && (
+                    <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-blue-600 dark:bg-[#58a6ff] rounded-full" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
+
+        {/* ==================== TAB 1: REPOSITORY DEBT REVIEW ==================== */}
+        {activeTab === 'repo-debt-review' && (
+          <div id="panel-repo-debt-review" role="tabpanel" aria-labelledby="tab-repo-debt-review" className="space-y-6">
+            <div className="p-4 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+                <label
+                  htmlFor="refactor-branch-select"
+                  className="text-xs font-mono font-semibold text-[#57606a] dark:text-[#8b949e] uppercase tracking-wider shrink-0 flex items-center gap-1.5"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-blue-600 dark:text-[#58a6ff]" />
+                  <span>Target Branch</span>
+                </label>
+
+                <div className="relative flex-1 max-w-xs">
+                  <select
+                    id="refactor-branch-select"
+                    value={selectedBranch}
+                    onChange={(e) => {
+                      setSelectedBranch(e.target.value);
+                      setReport(null);
+                      setReviewError(null);
+                      setCommitFeedback(null);
+                      setCommitPopoverOpen(false);
+                    }}
+                    disabled={isReviewing}
+                    className="w-full appearance-none pl-3 pr-8 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs sm:text-sm font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 disabled:opacity-60"
+                  >
+                    {branches.map((br) => (
+                      <option key={br} value={br}>
+                        {br}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#57606a] dark:text-[#8b949e] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+
+                <span className="text-[11px] font-mono text-[#57606a] dark:text-[#8b949e] flex items-center gap-1">
+                  {isLoadingBranches ? (
+                    <>
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                      <span>Loading branches...</span>
+                    </>
+                  ) : (
+                    <span>{branches.length} branch{branches.length === 1 ? '' : 'es'} available</span>
+                  )}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleBeginRepoReview}
+                disabled={isReviewing}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0"
+              >
+                {isReviewing ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Reviewing...</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 fill-white" />
+                    <span>Begin Review</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {reviewError && (
+              <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-xs font-mono text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{reviewError}</span>
+              </div>
+            )}
+
+            {isReviewing && <ReviewLoadingCard stageLabel={reviewStageLabel} isFadingOut={isFadingOut} />}
+
+            {!isReviewing && report && (
+              <DebtReviewReportView
+                report={report}
+                selectedCritiqueIdx={selectedCritiqueIdx}
+                onSelectCritiqueIdx={setSelectedCritiqueIdx}
+                activeCritique={activeRepoCritique}
+                renderDiffFooter={(critique) => (
+                  <div className="px-5 py-3.5 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-[#d0d7de] dark:border-[#30363d] space-y-3">
+                    {commitFeedback && (
+                      <div
+                        className={`p-3 rounded-lg text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2 border ${
+                          commitFeedback.type === 'success'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-700/50 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-700/50 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        <span>{commitFeedback.message}</span>
+                        {commitFeedback.commitUrl && (
+                          <a
+                            href={commitFeedback.commitUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline font-semibold shrink-0"
+                          >
+                            View Commit {commitFeedback.commitSha ? `(${commitFeedback.commitSha.slice(0, 7)})` : ''}
+                          </a>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+                        Target Branch: <strong className="text-[#24292f] dark:text-white">{report.branch}</strong>
+                        {critique.committedSha && (
+                          <span className="ml-2 text-emerald-600 dark:text-emerald-400">
+                            • Committed ({critique.committedSha.slice(0, 7)})
+                          </span>
+                        )}
+                      </span>
+
+                      <button
+                        type="button"
+                        disabled={!critique.hasChanges || isCommitting}
+                        onClick={() => setCommitPopoverOpen((prev) => !prev)}
+                        className="px-4 py-2 rounded-lg bg-[#238636] hover:bg-[#2ea043] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-xs self-start sm:self-auto"
+                      >
+                        <GitCommitHorizontal className="w-3.5 h-3.5" />
+                        <span>Commit Changes</span>
+                      </button>
+                    </div>
+
+                    {commitPopoverOpen && (
+                      <div className="mt-2 p-4 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] shadow-md space-y-3 animate-fadeIn">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-[#24292f] dark:text-white font-sans">
+                            Commit changes to {report.branch}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setCommitPopoverOpen(false)}
+                            className="text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-white"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={commitTitle}
+                          onChange={(e) => setCommitTitle(e.target.value)}
+                          placeholder="Commit message"
+                          className="w-full px-3 py-2 rounded-lg bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500"
+                        />
+
+                        <textarea
+                          rows={2}
+                          value={commitDescription}
+                          onChange={(e) => setCommitDescription(e.target.value)}
+                          placeholder="Add an optional extended description..."
+                          className="w-full px-3 py-2 rounded-lg bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 resize-none"
+                        />
+
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setCommitPopoverOpen(false)}
+                            className="px-3 py-1.5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#57606a] dark:text-[#c9d1d9] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128]"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCommitRepoChanges}
+                            disabled={isCommitting}
+                            className="px-4 py-1.5 rounded-lg bg-[#238636] hover:bg-[#2ea043] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                          >
+                            {isCommitting ? (
+                              <>
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                <span>Applying commit...</span>
+                              </>
+                            ) : (
+                              <span>Commit changes</span>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              />
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB 2: PULL REQUEST DEBT REVIEW ==================== */}
+        {activeTab === 'pr-debt-review' && (
+          <div id="panel-pr-debt-review" role="tabpanel" aria-labelledby="tab-pr-debt-review" className="space-y-6">
+            {/* Branch Selector Dropdown */}
+            <div className="p-4 rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+                <label
+                  htmlFor="pr-branch-select"
+                  className="text-xs font-mono font-semibold text-[#57606a] dark:text-[#8b949e] uppercase tracking-wider shrink-0 flex items-center gap-1.5"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-blue-600 dark:text-[#58a6ff]" />
+                  <span>Branch</span>
+                </label>
+
+                <div className="relative flex-1 max-w-xs">
+                  <select
+                    id="pr-branch-select"
+                    value={prBranch}
+                    onChange={(e) => {
+                      setPrBranch(e.target.value);
+                      setActivePr(null);
+                      setPrReport(null);
+                    }}
+                    disabled={isPrReviewing}
+                    className="w-full appearance-none pl-3 pr-8 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs sm:text-sm font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 disabled:opacity-60"
+                  >
+                    {branches.map((br) => (
+                      <option key={br} value={br}>
+                        {br}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#57606a] dark:text-[#8b949e] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+
+                <span className="text-[11px] font-mono text-[#57606a] dark:text-[#8b949e]">
+                  {isLoadingBranches ? 'Loading branches...' : `${branches.length} branch${branches.length === 1 ? '' : 'es'} available`}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => loadPullRequestsForBranch(prBranch)}
+                disabled={isLoadingPrs}
+                className="px-3.5 py-2 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] inline-flex items-center gap-1.5 transition-colors self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPrs ? 'animate-spin' : ''}`} />
+                <span>Refresh PRs</span>
+              </button>
+            </div>
+
+            {prListError && (
+              <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-xs font-mono text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{prListError}</span>
+              </div>
+            )}
+
+            {/* Dynamic Pull Requests List for Selected Branch */}
+            <div className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#d0d7de] dark:border-[#30363d] flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <GitPullRequest className="w-4 h-4 text-blue-600 dark:text-[#58a6ff]" />
+                  <h2 className="text-sm font-bold text-[#24292f] dark:text-white font-sans">
+                    Pull Requests on <code className="font-mono text-blue-600 dark:text-[#58a6ff]">{prBranch}</code>
+                  </h2>
+                </div>
+                <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+                  {isLoadingPrs ? 'Fetching...' : `${pullRequests.length} pull request(s)`}
+                </span>
+              </div>
+
+              {isLoadingPrs ? (
+                <div className="p-6 text-center text-xs font-mono text-[#57606a] dark:text-[#8b949e] flex items-center justify-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-blue-600 dark:text-[#58a6ff]" />
+                  <span>Loading pull requests from {repoProvider.toUpperCase()}...</span>
+                </div>
+              ) : pullRequests.length === 0 ? (
+                <div className="p-6 text-center text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+                  No pull requests found targeting or originating from branch "{prBranch}".
+                </div>
+              ) : (
+                <div className="divide-y divide-[#d0d7de] dark:divide-[#30363d] bg-white dark:bg-[#0d1117]">
+                  {pullRequests.map((prItem) => {
+                    const isSelectedPr = activePr?.number === prItem.number;
+                    const stateStyle = PR_STATE_BADGE[String(prItem.state || 'open').toLowerCase()] || PR_STATE_BADGE.open;
+                    return (
+                      <div
+                        key={prItem.number}
+                        className={`p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                          isSelectedPr ? 'bg-blue-50/40 dark:bg-blue-950/20' : 'hover:bg-[#f6f8fa]/70 dark:hover:bg-[#161b22]/50'
+                        }`}
+                      >
+                        <div className="space-y-1.5 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-mono font-bold text-blue-600 dark:text-[#58a6ff]">
+                              #{prItem.number}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => loadSavedPrReview(prItem)}
+                              className="text-sm font-bold text-[#24292f] dark:text-white font-sans text-left hover:text-blue-600 dark:hover:text-[#58a6ff] transition-colors truncate"
+                            >
+                              {prItem.title}
+                            </button>
+                            <span className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded border ${stateStyle}`}>
+                              {prItem.state}
+                            </span>
+                            {prItem.htmlUrl && (
+                              <a
+                                href={prItem.htmlUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[#57606a] dark:text-[#8b949e] hover:text-blue-600 dark:hover:text-[#58a6ff]"
+                                title="Open pull request on Git provider"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            )}
+                          </div>
+
+                          <p className="text-xs text-[#57606a] dark:text-[#c9d1d9] font-sans line-clamp-2 leading-relaxed">
+                            {prItem.shortDescription}
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#57606a] dark:text-[#8b949e]">
+                            <span>Author: @{prItem.author}</span>
+                            <span>•</span>
+                            <span>
+                              {prItem.headBranch} → {prItem.baseBranch}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleBeginPrReview(prItem)}
+                          disabled={isPrReviewing}
+                          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0 self-start sm:self-center"
+                        >
+                          {isPrReviewing && isSelectedPr ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              <span>Reviewing...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5 fill-white" />
+                              <span>Begin Review</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {prReviewError && (
+              <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-xs font-mono text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{prReviewError}</span>
+              </div>
+            )}
+
+            {isPrReviewing && <ReviewLoadingCard stageLabel={prStageLabel} isFadingOut={isPrFadingOut} />}
+
+            {/* Generated PR Debt Review Reports + Apply / Continue + Make Pull Request Controls */}
+            {!isPrReviewing && prReport && (
+              <DebtReviewReportView
+                report={prReport}
+                selectedCritiqueIdx={prCritiqueIdx}
+                onSelectCritiqueIdx={setPrCritiqueIdx}
+                activeCritique={activePrCritique}
+                renderDiffFooter={(critique) => {
+                  const decision = prFileDecisions[critique.filePath];
+                  return (
+                    <div className="px-5 py-4 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-[#d0d7de] dark:border-[#30363d] space-y-4">
+                      {/* Step A: Apply changes vs Continue without applying */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs font-mono text-[#57606a] dark:text-[#8b949e] flex flex-wrap items-center gap-2">
+                          <span>
+                            Decision for <strong className="text-[#24292f] dark:text-white">{critique.filePath}</strong>:
+                          </span>
+                          {decision?.status === 'applied' && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-semibold">
+                              Optimized Changes Applied ({appliedFilesList.length} queued)
+                            </span>
+                          )}
+                          {decision?.status === 'skipped' && (
+                            <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[#57606a] dark:text-slate-300 border border-slate-500/30">
+                              Kept Original Code (Skipped)
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!critique.hasChanges || isCreatingPr}
+                            onClick={() => handleApplyPrChange(critique)}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                              decision?.status === 'applied'
+                                ? 'bg-[#238636] text-white ring-2 ring-emerald-400/50'
+                                : 'bg-[#238636] hover:bg-[#2ea043] text-white'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Apply changes</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isCreatingPr}
+                            onClick={() => handleContinueWithoutApplying(critique)}
+                            className="px-3.5 py-2 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-semibold text-[#24292f] dark:text-[#c9d1d9] inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <span>Continue without applying</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Step B: Pull Request Message + Context Input Row with Rightmost "Make Pull Request" Button */}
+                      <div className="pt-3 border-t border-[#d0d7de] dark:border-[#30363d] space-y-2.5">
+                        {makePrFeedback && (
+                          <div
+                            className={`p-3 rounded-lg text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2 border ${
+                              makePrFeedback.type === 'success'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-700/50 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-700/50 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            <span>{makePrFeedback.message}</span>
+                            {makePrFeedback.prUrl && (
+                              <a
+                                href={makePrFeedback.prUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline font-semibold shrink-0 inline-flex items-center gap-1"
+                              >
+                                <span>Open PR #{makePrFeedback.prNumber}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-col lg:flex-row lg:items-end gap-3">
+                          <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              ref={prMessageInputRef}
+                              type="text"
+                              value={prInputTitle}
+                              onChange={(e) => setPrInputTitle(e.target.value)}
+                              placeholder="Enter pull request message / title..."
+                              className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500"
+                            />
+                            <input
+                              type="text"
+                              value={prInputContext}
+                              onChange={(e) => setPrInputContext(e.target.value)}
+                              placeholder="Add extra context / short description for the pull request..."
+                              className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleMakePullRequest}
+                            disabled={isCreatingPr}
+                            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0 lg:ml-auto"
+                          >
+                            {isCreatingPr ? (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                <span>Creating PR...</span>
+                              </>
+                            ) : (
+                              <>
+                                <GitPullRequest className="w-3.5 h-3.5" />
+                                <span>Make Pull Request</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB 3: SUMMARY ==================== */}
+        {activeTab === 'summary' && (
+          <div id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" />
+        )}
       </div>
     </div>
   );

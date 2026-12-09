@@ -92,6 +92,40 @@ try {
     );
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS repository_reviews (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_key TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      provider_repo_id TEXT NOT NULL,
+      repo_full_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      status TEXT DEFAULT 'completed',
+      report_json TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_key, provider, provider_repo_id, branch)
+    );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pull_request_reviews (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_key TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      provider_repo_id TEXT NOT NULL,
+      repo_full_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      pr_number TEXT NOT NULL,
+      pr_title TEXT DEFAULT '',
+      status TEXT DEFAULT 'completed',
+      report_json TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_key, provider, provider_repo_id, branch, pr_number)
+    );
+  `);
+
   // One-time safe migration from legacy github_connections into provider_connections + connected_repositories
   try {
     const legacyRows = db.prepare('SELECT * FROM github_connections').all();
@@ -342,6 +376,8 @@ export function getAllUsers() {
 
 const providerJsonPath = path.join(dataDir, 'provider_connections.json');
 const reposJsonPath = path.join(dataDir, 'connected_repositories.json');
+const reviewsJsonPath = path.join(dataDir, 'repository_reviews.json');
+const prReviewsJsonPath = path.join(dataDir, 'pull_request_reviews.json');
 
 function loadJsonFile(filePath) {
   if (!fs.existsSync(filePath)) return [];
@@ -759,4 +795,282 @@ export function getGitHubConnection(userKey = 'default') {
 
 export function deleteGitHubConnection(userKey = 'default') {
   return deleteProviderConnection(userKey, 'github');
+}
+
+export function updateRepositoryBranches({ userKey = 'default', provider = 'github', repoId, branches = [] }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '');
+  const normalizedBranches = Array.from(
+    new Set((Array.isArray(branches) ? branches : []).map((b) => String(b || '').trim()).filter(Boolean))
+  );
+  if (!cleanRepoId || normalizedBranches.length === 0) return [];
+  const now = new Date().toISOString();
+
+  if (useSqlite && db) {
+    db.prepare(`
+      UPDATE connected_repositories
+      SET branches_json = ?, updated_at = ?
+      WHERE user_key = ? AND provider = ? AND provider_repo_id = ?
+    `).run(JSON.stringify(normalizedBranches), now, cleanKey, cleanProvider, cleanRepoId);
+    return normalizedBranches;
+  }
+
+  const all = loadJsonFile(reposJsonPath);
+  const idx = all.findIndex(
+    (r) => r.user_key === cleanKey && r.provider === cleanProvider && String(r.provider_repo_id) === cleanRepoId
+  );
+  if (idx !== -1) {
+    all[idx] = { ...all[idx], branches_json: JSON.stringify(normalizedBranches), updated_at: now };
+    saveJsonFile(reposJsonPath, all);
+  }
+  return normalizedBranches;
+}
+
+export function saveRepositoryReview({
+  userKey = 'default',
+  provider = 'github',
+  repoId,
+  repoFullName = '',
+  branch = 'main',
+  status = 'completed',
+  report
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || repoFullName || 'unknown');
+  const cleanBranch = String(branch || 'main').trim() || 'main';
+  const now = new Date().toISOString();
+  const serialized = JSON.stringify(report || {});
+
+  if (useSqlite && db) {
+    db.prepare(`
+      INSERT INTO repository_reviews (
+        user_key, provider, provider_repo_id, repo_full_name, branch, status, report_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_key, provider, provider_repo_id, branch) DO UPDATE SET
+        repo_full_name = excluded.repo_full_name,
+        status = excluded.status,
+        report_json = excluded.report_json,
+        updated_at = excluded.updated_at
+    `).run(cleanKey, cleanProvider, cleanRepoId, repoFullName, cleanBranch, status, serialized, now, now);
+
+    return getRepositoryReview({ userKey: cleanKey, provider: cleanProvider, repoId: cleanRepoId, branch: cleanBranch });
+  }
+
+  const rows = loadJsonFile(reviewsJsonPath);
+  const filtered = rows.filter(
+    (r) => !(r.user_key === cleanKey && r.provider === cleanProvider && String(r.provider_repo_id) === cleanRepoId && r.branch === cleanBranch)
+  );
+  const record = {
+    id: Date.now(),
+    user_key: cleanKey,
+    provider: cleanProvider,
+    provider_repo_id: cleanRepoId,
+    repo_full_name: repoFullName,
+    branch: cleanBranch,
+    status,
+    report_json: serialized,
+    created_at: now,
+    updated_at: now
+  };
+  filtered.push(record);
+  saveJsonFile(reviewsJsonPath, filtered);
+  return {
+    id: record.id,
+    userKey: cleanKey,
+    provider: cleanProvider,
+    repoId: cleanRepoId,
+    repoFullName,
+    branch: cleanBranch,
+    status,
+    report: report || {},
+    updatedAt: now
+  };
+}
+
+export function getRepositoryReview({ userKey = 'default', provider = 'github', repoId, repoFullName = '', branch = 'main' }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || repoFullName || 'unknown');
+  const cleanBranch = String(branch || 'main').trim() || 'main';
+
+  let row = null;
+  if (useSqlite && db) {
+    row = db
+      .prepare('SELECT * FROM repository_reviews WHERE user_key = ? AND provider = ? AND provider_repo_id = ? AND branch = ?')
+      .get(cleanKey, cleanProvider, cleanRepoId, cleanBranch);
+    if (!row && repoFullName) {
+      row = db
+        .prepare('SELECT * FROM repository_reviews WHERE user_key = ? AND provider = ? AND repo_full_name = ? AND branch = ?')
+        .get(cleanKey, cleanProvider, repoFullName, cleanBranch);
+    }
+  } else {
+    const rows = loadJsonFile(reviewsJsonPath);
+    row = rows.find(
+      (r) =>
+        r.user_key === cleanKey &&
+        r.provider === cleanProvider &&
+        (String(r.provider_repo_id) === cleanRepoId || (repoFullName && r.repo_full_name === repoFullName)) &&
+        r.branch === cleanBranch
+    );
+  }
+
+  if (!row) return null;
+  let parsedReport = null;
+  try {
+    parsedReport = JSON.parse(row.report_json || '{}');
+  } catch {
+    parsedReport = null;
+  }
+  return {
+    id: row.id,
+    userKey: row.user_key,
+    provider: row.provider,
+    repoId: String(row.provider_repo_id),
+    repoFullName: row.repo_full_name,
+    branch: row.branch,
+    status: row.status,
+    report: parsedReport,
+    updatedAt: row.updated_at
+  };
+}
+
+export function savePullRequestReview({
+  userKey = 'default',
+  provider = 'github',
+  repoId,
+  repoFullName = '',
+  branch = 'main',
+  prNumber,
+  prTitle = '',
+  status = 'completed',
+  report
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || repoFullName || 'unknown');
+  const cleanBranch = String(branch || 'main').trim() || 'main';
+  const cleanPr = String(prNumber || '');
+  const now = new Date().toISOString();
+  const serialized = JSON.stringify(report || {});
+
+  if (useSqlite && db) {
+    db.prepare(`
+      INSERT INTO pull_request_reviews (
+        user_key, provider, provider_repo_id, repo_full_name, branch, pr_number, pr_title, status, report_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_key, provider, provider_repo_id, branch, pr_number) DO UPDATE SET
+        repo_full_name = excluded.repo_full_name,
+        pr_title = excluded.pr_title,
+        status = excluded.status,
+        report_json = excluded.report_json,
+        updated_at = excluded.updated_at
+    `).run(cleanKey, cleanProvider, cleanRepoId, repoFullName, cleanBranch, cleanPr, prTitle, status, serialized, now, now);
+
+    return getPullRequestReview({ userKey: cleanKey, provider: cleanProvider, repoId: cleanRepoId, branch: cleanBranch, prNumber: cleanPr });
+  }
+
+  const rows = loadJsonFile(prReviewsJsonPath);
+  const filtered = rows.filter(
+    (r) =>
+      !(
+        r.user_key === cleanKey &&
+        r.provider === cleanProvider &&
+        String(r.provider_repo_id) === cleanRepoId &&
+        r.branch === cleanBranch &&
+        String(r.pr_number) === cleanPr
+      )
+  );
+  const record = {
+    id: Date.now(),
+    user_key: cleanKey,
+    provider: cleanProvider,
+    provider_repo_id: cleanRepoId,
+    repo_full_name: repoFullName,
+    branch: cleanBranch,
+    pr_number: cleanPr,
+    pr_title: prTitle,
+    status,
+    report_json: serialized,
+    created_at: now,
+    updated_at: now
+  };
+  filtered.push(record);
+  saveJsonFile(prReviewsJsonPath, filtered);
+  return {
+    id: record.id,
+    userKey: cleanKey,
+    provider: cleanProvider,
+    repoId: cleanRepoId,
+    repoFullName,
+    branch: cleanBranch,
+    prNumber: cleanPr,
+    prTitle,
+    status,
+    report: report || {},
+    updatedAt: now
+  };
+}
+
+export function getPullRequestReview({
+  userKey = 'default',
+  provider = 'github',
+  repoId,
+  repoFullName = '',
+  branch = 'main',
+  prNumber
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || repoFullName || 'unknown');
+  const cleanBranch = String(branch || 'main').trim() || 'main';
+  const cleanPr = String(prNumber || '');
+
+  let row = null;
+  if (useSqlite && db) {
+    row = db
+      .prepare(
+        'SELECT * FROM pull_request_reviews WHERE user_key = ? AND provider = ? AND provider_repo_id = ? AND branch = ? AND pr_number = ?'
+      )
+      .get(cleanKey, cleanProvider, cleanRepoId, cleanBranch, cleanPr);
+    if (!row && repoFullName) {
+      row = db
+        .prepare(
+          'SELECT * FROM pull_request_reviews WHERE user_key = ? AND provider = ? AND repo_full_name = ? AND branch = ? AND pr_number = ?'
+        )
+        .get(cleanKey, cleanProvider, repoFullName, cleanBranch, cleanPr);
+    }
+  } else {
+    const rows = loadJsonFile(prReviewsJsonPath);
+    row = rows.find(
+      (r) =>
+        r.user_key === cleanKey &&
+        r.provider === cleanProvider &&
+        (String(r.provider_repo_id) === cleanRepoId || (repoFullName && r.repo_full_name === repoFullName)) &&
+        r.branch === cleanBranch &&
+        String(r.pr_number) === cleanPr
+    );
+  }
+
+  if (!row) return null;
+  let parsedReport = null;
+  try {
+    parsedReport = JSON.parse(row.report_json || '{}');
+  } catch {
+    parsedReport = null;
+  }
+  return {
+    id: row.id,
+    userKey: row.user_key,
+    provider: row.provider,
+    repoId: String(row.provider_repo_id),
+    repoFullName: row.repo_full_name,
+    branch: row.branch,
+    prNumber: String(row.pr_number),
+    prTitle: row.pr_title,
+    status: row.status,
+    report: parsedReport,
+    updatedAt: row.updated_at
+  };
 }
