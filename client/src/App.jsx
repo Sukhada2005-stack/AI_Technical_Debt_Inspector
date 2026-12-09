@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Navbar from './components/Navbar';
 import LandingPage from './components/LandingPage';
 import Dashboard from './components/Dashboard';
@@ -6,10 +6,12 @@ import AuthModal from './components/AuthModal';
 import Sidebar from './components/Sidebar';
 import Workspaces from './components/Workspaces';
 import Docs from './components/Docs';
+import RefactorPilot from './components/RefactorPilot';
 
 export default function App() {
   // Navigation & View state
-  const [currentView, setCurrentView] = useState('landing'); // 'landing' | 'dashboard'
+  const [currentView, setCurrentView] = useState('landing'); // 'landing' | 'dashboard' | 'workspaces' | 'refactor-pilot' | 'docs'
+  const [activeRefactorRepo, setActiveRefactorRepo] = useState(null);
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem('ai_inspector_user');
@@ -82,6 +84,15 @@ export default function App() {
   const [branch, setBranch] = useState('main');
   const [isScanning, setIsScanning] = useState(false);
   const [activeStep, setActiveStep] = useState(4); // 4 = all agents ready
+  const [scanError, setScanError] = useState(null);
+  const scanAbortRef = useRef(false);
+  const userKey = currentUser?.id ? `user_${currentUser.id}` : 'default';
+
+  useEffect(() => {
+    return () => {
+      scanAbortRef.current = true;
+    };
+  }, []);
 
   const [scanResults, setScanResults] = useState({
     codeHealthIndex: 42,
@@ -234,36 +245,91 @@ export class AuthService {
     ]
   });
 
-  // Handler to trigger scan sequence
-  const handleStartScan = async () => {
+  // Handler to trigger real backend scan & poll progress until completion
+  const handleStartScan = async (overrideRepoUrl, overrideBranch, overrideSampleCode) => {
+    const targetRepoUrl = typeof overrideRepoUrl === 'string' ? overrideRepoUrl : repoUrl;
+    const targetBranch = typeof overrideBranch === 'string' ? overrideBranch : branch;
+
+    scanAbortRef.current = true;
+    await new Promise((r) => setTimeout(r, 0));
+    scanAbortRef.current = false;
+
     setIsScanning(true);
+    setScanError(null);
     setActiveStep(0); // Start Scanner
 
     try {
-      fetch('/api/scan', {
+      const startRes = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repoUrl, branch })
-      }).catch(() => {
-        // Fallback to simulated local orchestration
+        body: JSON.stringify({
+          repoUrl: targetRepoUrl,
+          branch: targetBranch,
+          userKey,
+          ...(overrideSampleCode ? { sampleCode: overrideSampleCode } : {})
+        })
       });
-    } catch {
-      // ignore
-    }
 
-    setTimeout(() => setActiveStep(1), 1200);
-    setTimeout(() => setActiveStep(2), 2400);
-    setTimeout(() => setActiveStep(3), 3600);
-    setTimeout(() => {
-      setActiveStep(4);
-      setIsScanning(false);
-    }, 4800);
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.scanId) {
+        throw new Error(startData.error || 'Failed to initiate repository scan.');
+      }
+
+      // Poll GET /api/scan/:id every ~1s until completed or failed
+      for (let attempt = 0; attempt < 90; attempt += 1) {
+        if (scanAbortRef.current) return;
+        await new Promise((r) => setTimeout(r, 1000));
+        if (scanAbortRef.current) return;
+
+        const pollRes = await fetch(`/api/scan/${encodeURIComponent(startData.scanId)}`);
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) {
+          throw new Error(pollData.error || 'Failed to retrieve scan status.');
+        }
+
+        if (typeof pollData.activeAgentIndex === 'number') {
+          setActiveStep(pollData.activeAgentIndex);
+        }
+
+        if (pollData.status === 'completed') {
+          if (pollData.results) {
+            setScanResults(pollData.results);
+          }
+          if (pollData.branch && pollData.branch !== targetBranch) {
+            setBranch(pollData.branch);
+          }
+          setActiveStep(4);
+          setIsScanning(false);
+          return;
+        }
+
+        if (pollData.status === 'failed') {
+          throw new Error(pollData.error || 'Repository inspection failed.');
+        }
+      }
+
+      throw new Error('Scan timed out while waiting for analysis results.');
+    } catch (err) {
+      if (!scanAbortRef.current) {
+        setScanError(err.message || 'Unable to inspect repository. Verify backend and repository access.');
+        setActiveStep(4);
+        setIsScanning(false);
+      }
+    }
   };
 
-  const handleLoadDemo = () => {
-    setRepoUrl('https://github.com/acube-ai/legacy-auth-service');
+  const handleLoadDemo = async () => {
+    const demoUrl = 'https://github.com/acube-ai/legacy-auth-service';
+    setRepoUrl(demoUrl);
     setBranch('main');
-    handleStartScan();
+    let sampleCode = '';
+    try {
+      const demos = await fetch('/api/demo-projects').then((r) => (r.ok ? r.json() : []));
+      sampleCode = demos?.[0]?.sampleCode || '';
+    } catch {
+      sampleCode = '';
+    }
+    handleStartScan(demoUrl, 'main', sampleCode || undefined);
   };
 
   // Auth Modal triggers
@@ -291,8 +357,18 @@ export class AuthService {
     setCurrentView('workspaces');
   };
 
+  const handleOpenRefactorPilot = (repo, selectedBranch) => {
+    if (!repo) return;
+    const resolvedBranch = selectedBranch || repo.selectedBranch || repo.defaultBranch || 'main';
+    if (repo.url) setRepoUrl(repo.url);
+    setBranch(resolvedBranch);
+    setActiveRefactorRepo({ ...repo, activeBranch: resolvedBranch });
+    setCurrentView('refactor-pilot');
+  };
+
   const handleLogout = () => {
     setCurrentUser(null);
+    setActiveRefactorRepo(null);
     try {
       localStorage.removeItem('ai_inspector_user');
     } catch {
@@ -342,7 +418,7 @@ export class AuthService {
 
             {/* Main Content Area (Offset with pl-16 for collapsed sidebar) */}
             <main className="flex-1 pl-16 min-w-0 transition-all duration-300 bg-white dark:bg-[#0d1117]">
-              {currentView === 'dashboard' ? (
+              <div className={currentView === 'dashboard' ? 'contents' : 'hidden'} aria-hidden={currentView !== 'dashboard'}>
                 <Dashboard
                   repoUrl={repoUrl}
                   setRepoUrl={setRepoUrl}
@@ -353,19 +429,28 @@ export class AuthService {
                   onLoadDemo={handleLoadDemo}
                   activeStep={activeStep}
                   scanResults={scanResults}
+                  scanError={scanError}
                 />
-              ) : (
+              </div>
+              <div className={currentView === 'workspaces' ? 'contents' : 'hidden'} aria-hidden={currentView !== 'workspaces'}>
                 <Workspaces
                   currentRepoUrl={repoUrl}
                   currentUser={currentUser}
                   githubNotice={githubCallbackNotice}
                   onClearGithubNotice={() => setGithubCallbackNotice(null)}
+                  onOpenRefactorPilot={handleOpenRefactorPilot}
                   onLaunchInspect={(selectedRepoUrl, selectedBranch) => {
                     setRepoUrl(selectedRepoUrl);
                     setBranch(selectedBranch);
                     setCurrentView('dashboard');
-                    handleStartScan();
+                    handleStartScan(selectedRepoUrl, selectedBranch);
                   }}
+                />
+              </div>
+              {currentView === 'refactor-pilot' && activeRefactorRepo && (
+                <RefactorPilot
+                  key={`${activeRefactorRepo.provider || 'github'}-${activeRefactorRepo.id || activeRefactorRepo.fullName}`}
+                  repo={activeRefactorRepo}
                 />
               )}
             </main>

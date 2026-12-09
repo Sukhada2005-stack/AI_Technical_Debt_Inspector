@@ -23,6 +23,9 @@ import {
   getProviderRepositories,
   updateRepositoryConfig
 } from './db.js';
+import * as scanner from './scanner.js';
+import * as agent from './agent.js';
+import { fetchRepoSourceFiles } from './repoFetcher.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1260,16 +1263,20 @@ app.get('/api/providers/status', (req, res) => {
 app.get('/api/providers/connections', async (req, res) => {
   try {
     const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
-    const current = getAllProviderConnections(userKey);
+    const shouldSync = req.query.sync === '1' || req.query.sync === 'true';
 
-    for (const provider of ['github', 'gitlab', 'bitbucket']) {
-      if (current[provider]) {
-        try {
-          await syncProviderLive(userKey, provider);
-        } catch (syncErr) {
-          console.warn(`[${provider} Auto-Sync Warning]`, syncErr.message);
-        }
-      }
+    if (shouldSync) {
+      const current = getAllProviderConnections(userKey);
+      const activeProviders = ['github', 'gitlab', 'bitbucket'].filter((p) => Boolean(current[p]));
+      await Promise.allSettled(
+        activeProviders.map(async (provider) => {
+          try {
+            await syncProviderLive(userKey, provider);
+          } catch (syncErr) {
+            console.warn(`[${provider} Auto-Sync Warning]`, syncErr.message);
+          }
+        })
+      );
     }
 
     const connections = getAllProviderConnections(userKey);
@@ -1368,26 +1375,325 @@ app.get('/api/demo-projects', (req, res) => {
   res.json(DEMO_PROJECTS);
 });
 
-// Trigger a scan
+const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const SEVERITY_WEIGHT = { critical: 5, high: 3, medium: 2, low: 1, info: 0.5 };
+
+function estimateCyclomaticComplexity(code = '') {
+  const branches = (code.match(/\b(if|else\s+if|elif|for|while|case|catch|except)\b|&&|\|\||\?/g) || []).length;
+  const funcs = Math.max(1, (code.match(/\b(function|def|async\s+def)\b|=>/g) || []).length);
+  const raw = 1 + branches / funcs;
+  return Number(Math.min(35, Math.max(1, raw)).toFixed(1));
+}
+
+function buildDependencyGraph(fileAnalyses) {
+  const topFiles = fileAnalyses.slice(0, 6);
+  const idByPath = new Map(topFiles.map((f, idx) => [f.path, String(idx + 1)]));
+
+  const rawEdges = [];
+  for (let i = 0; i < topFiles.length; i += 1) {
+    const srcFile = topFiles[i];
+    const srcId = String(i + 1);
+    const importMatches = [
+      ...srcFile.content.matchAll(/(?:from\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\s+['"]([^'"]+)['"])/g),
+      ...srcFile.content.matchAll(/^\s*(?:from|import)\s+([a-zA-Z0-9_.]+)/gm)
+    ];
+
+    const seenTargets = new Set();
+    for (const match of importMatches) {
+      const ref = (match[1] || match[2] || match[3] || '').replace(/^\.\//, '').replace(/\./g, '/');
+      if (!ref) continue;
+      for (const [candidatePath, dstId] of idByPath.entries()) {
+        if (dstId === srcId || seenTargets.has(dstId)) continue;
+        const baseNoExt = candidatePath.replace(/\.[^.]+$/, '');
+        if (baseNoExt.endsWith(ref) || candidatePath.includes(ref.split('/').pop())) {
+          seenTargets.add(dstId);
+          rawEdges.push({
+            source: srcId,
+            target: dstId,
+            type: srcFile.findings.length > 0 ? 'tightly-coupled' : 'healthy',
+            label: srcFile.findings.length > 0 ? 'coupled import' : 'clean import'
+          });
+        }
+      }
+    }
+  }
+
+  const incomingCount = new Map();
+  const outgoingCount = new Map();
+  for (const e of rawEdges) {
+    outgoingCount.set(e.source, (outgoingCount.get(e.source) || 0) + 1);
+    incomingCount.set(e.target, (incomingCount.get(e.target) || 0) + 1);
+  }
+
+  const nodes = topFiles.map((f, idx) => {
+    const id = String(idx + 1);
+    const comp = estimateCyclomaticComplexity(f.content);
+    const tier = comp >= 12 ? 'High' : comp >= 6 ? 'Medium' : 'Low';
+    return {
+      id,
+      label: f.path,
+      type: f.findings.length > 0 || comp >= 12 ? 'debt' : 'healthy',
+      complexity: `${tier} (${comp})`,
+      incoming: incomingCount.get(id) || 0,
+      outgoing: outgoingCount.get(id) || 0
+    };
+  });
+
+  return { nodes, edges: rawEdges };
+}
+
+function mapInspectionToDashboard({ repoUrl, branch, fetched, fileAnalyses, aiResult, targetFile, geminiWarning }) {
+  const allStatic = fileAnalyses.flatMap((f) =>
+    f.findings.map((item) => ({ ...item, filePath: f.path }))
+  );
+  const aiFindings = (aiResult?.findings || []).map((item) => ({
+    ...item,
+    filePath: targetFile.path
+  }));
+
+  const combinedFindings = [...allStatic, ...aiFindings].sort(
+    (a, b) => (SEVERITY_RANK[a?.severity] ?? 5) - (SEVERITY_RANK[b?.severity] ?? 5)
+  );
+
+  let highIssues = 0;
+  let mediumIssues = 0;
+  let lowIssues = 0;
+  for (const f of combinedFindings) {
+    const sev = String(f?.severity || 'low').toLowerCase();
+    if (sev === 'critical' || sev === 'high') highIssues += 1;
+    else if (sev === 'medium') mediumIssues += 1;
+    else lowIssues += 1;
+  }
+
+  const totalIssues = highIssues + mediumIssues + lowIssues;
+  const fallbackHealth = Math.max(15, Math.min(98, 100 - highIssues * 12 - mediumIssues * 6 - lowIssues * 2));
+  const codeHealthIndex = typeof aiResult?.quality_score === 'number'
+    ? Math.max(0, Math.min(100, Math.round(aiResult.quality_score)))
+    : fallbackHealth;
+
+  const avgComplexity = fileAnalyses.length
+    ? Number(
+        (
+          fileAnalyses.reduce((acc, f) => acc + estimateCyclomaticComplexity(f.content), 0) /
+          fileAnalyses.length
+        ).toFixed(1)
+      )
+    : 1.0;
+
+  const technicalDebtHours = Number((highIssues * 4.5 + mediumIssues * 2.0 + lowIssues * 0.75).toFixed(1));
+  const totalLinesAnalyzed = fileAnalyses.reduce(
+    (acc, f) => acc + f.content.split(/\r\n|\r|\n/).length,
+    0
+  );
+
+  const actionablePlan = combinedFindings.slice(0, 4).map((f, idx) => ({
+    step: idx + 1,
+    title: `${f.title}${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}`,
+    impact: `${String(f.severity || 'medium').toUpperCase()} • ${f.category || 'quality'}`,
+    description: f.suggestion || f.detail || 'Refactor this code smell to improve maintainability and security.'
+  }));
+
+  if (actionablePlan.length === 0) {
+    actionablePlan.push({
+      step: 1,
+      title: `Maintain Clean Standards Across ${targetFile.path}`,
+      impact: 'LOW • quality',
+      description: 'No high-risk security or structural defects were flagged in the scanned files.'
+    });
+  }
+
+  const comprehensionSummary =
+    aiResult?.summary ||
+    `Static analysis scanned ${fileAnalyses.length} source files (${totalLinesAnalyzed} lines) on ${fetched.fullName}@${branch} and identified ${totalIssues} findings (${highIssues} high/critical, ${mediumIssues} medium, ${lowIssues} low).${geminiWarning ? ` (${geminiWarning})` : ''}`;
+
+  return {
+    codeHealthIndex,
+    cyclomaticComplexityAvg: avgComplexity,
+    maintainabilityRating: codeHealthIndex >= 80 ? 'A' : codeHealthIndex >= 65 ? 'B' : codeHealthIndex >= 50 ? 'C' : 'D',
+    totalLinesAnalyzed,
+    technicalDebtHours,
+    summary: {
+      highIssues,
+      mediumIssues,
+      lowIssues,
+      totalIssues
+    },
+    comprehensionSummary,
+    findings: combinedFindings,
+    scannedFiles: fileAnalyses.map((f) => ({ path: f.path, findingsCount: f.findings.length })),
+    agents: [
+      {
+        id: 'scanner',
+        name: 'Repository Scanner',
+        role: 'Ingestion & Graphing',
+        status: 'completed',
+        color: 'emerald',
+        findings: `Fetched ${fileAnalyses.length} source files (${totalLinesAnalyzed} lines) from ${fetched.fullName}@${branch}.`
+      },
+      {
+        id: 'static',
+        name: 'Static Analysis Agent',
+        role: 'Code Quality & Structure',
+        status: 'completed',
+        color: 'cyan',
+        findings: `Avg cyclomatic complexity = ${avgComplexity}. Detected ${allStatic.filter((f) => f.category !== 'secret_leak' && f.category !== 'vulnerability').length} code quality/AST items.`
+      },
+      {
+        id: 'security',
+        name: 'Security Agent',
+        role: 'Vulnerability Detection',
+        status: 'completed',
+        color: 'amber',
+        findings: `Detected ${allStatic.filter((f) => f.category === 'secret_leak' || f.category === 'vulnerability').length} static security/secret findings; secrets redacted before LLM.`
+      },
+      {
+        id: 'planner',
+        name: 'Refactoring Planner',
+        role: 'Synthesis & PR Generation',
+        status: 'completed',
+        color: 'violet',
+        findings: aiResult
+          ? `Gemini analyzed ${targetFile.path} and generated refactored modular code.`
+          : `Prepared ${actionablePlan.length} static remediation steps for ${targetFile.path}.`
+      }
+    ],
+    dependencyGraph: buildDependencyGraph(fileAnalyses),
+    codeDiff: {
+      fileName: targetFile.path,
+      originalTitle: `Original Source (${targetFile.path})`,
+      refactoredTitle: 'Refactored Code (AI Clean Architecture)',
+      originalCode: targetFile.safeCode,
+      refactoredCode: aiResult?.cleaned_code || targetFile.safeCode
+    },
+    actionablePlan
+  };
+}
+
+async function runInspectionPipeline(scanId, { repoUrl, branch = 'main', userKey = 'default', sampleCode }) {
+  const updateScan = (patch) => {
+    const current = scans.get(scanId);
+    if (current) {
+      scans.set(scanId, { ...current, ...patch });
+    }
+  };
+
+  try {
+    // Stage 0: Repository Scanner (fetch source files or use provided sampleCode)
+    updateScan({ activeAgentIndex: 0 });
+
+    let fetched;
+    if (sampleCode && typeof sampleCode === 'string' && sampleCode.trim()) {
+      fetched = {
+        provider: 'local',
+        fullName: repoUrl || 'sample/snippet',
+        branch,
+        totalRepoFiles: 1,
+        files: [{ path: 'routes/auth.js', content: sampleCode, size: Buffer.byteLength(sampleCode, 'utf8') }]
+      };
+    } else {
+      const savedRepos = getProviderRepositories(userKey);
+      const matchedRepo = savedRepos.find((r) => r.url === repoUrl || repoUrl?.includes(r.fullName));
+      fetched = await fetchRepoSourceFiles({
+        repoUrl,
+        branch: branch || matchedRepo?.selectedBranch || matchedRepo?.defaultBranch || 'main',
+        userKey,
+        maxFiles: 12,
+        rootDir: matchedRepo?.rootDir || '/'
+      });
+    }
+
+    if (!fetched.files || fetched.files.length === 0) {
+      throw new Error('No supported source files (.py, .js, .jsx, .ts, .tsx) were found to inspect in this repository.');
+    }
+
+    // Stage 1 & 2: Static Analysis & Security Scanning (+ secret redaction)
+    updateScan({ activeAgentIndex: 1 });
+    const fileAnalyses = fetched.files.map((file) => {
+      const findings = scanner.runAll(file.content, file.path);
+      const safeCode = scanner.redact(file.content);
+      const riskScore = findings.reduce((sum, f) => sum + (SEVERITY_WEIGHT[f.severity] ?? 1), 0);
+      return {
+        ...file,
+        findings,
+        safeCode,
+        riskScore
+      };
+    });
+
+    updateScan({ activeAgentIndex: 2 });
+
+    // Pick highest-risk (or largest primary) file for Gemini semantic review & refactoring
+    const sortedByRisk = [...fileAnalyses].sort((a, b) => {
+      if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
+      return b.size - a.size;
+    });
+    const targetFile = sortedByRisk[0];
+
+    // Stage 3: Gemini Semantic Comprehension & Refactoring
+    updateScan({ activeAgentIndex: 3 });
+    let aiResult = null;
+    let geminiWarning = '';
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        aiResult = await agent.analyze(targetFile.safeCode, targetFile.path, targetFile.findings);
+      } catch (aiErr) {
+        geminiWarning = `Gemini fallback: ${aiErr.message}`;
+        console.warn('[Scan Pipeline Gemini Warning]', aiErr.message);
+      }
+    } else {
+      geminiWarning = 'GEMINI_API_KEY not configured in server/.env';
+    }
+
+    const results = mapInspectionToDashboard({
+      repoUrl,
+      branch: fetched.branch,
+      fetched,
+      fileAnalyses,
+      aiResult,
+      targetFile,
+      geminiWarning
+    });
+
+    updateScan({
+      status: 'completed',
+      activeAgentIndex: 4,
+      branch: fetched.branch,
+      results
+    });
+  } catch (err) {
+    console.error('[Scan Pipeline Error]', err);
+    updateScan({
+      status: 'failed',
+      error: err.message || 'Repository inspection failed.'
+    });
+  }
+}
+
+// Trigger an asynchronous real inspection scan
 app.post('/api/scan', (req, res) => {
-  const { repoUrl, branch = 'main', sampleCode } = req.body;
+  const { repoUrl, branch = 'main', userKey = 'default', sampleCode } = req.body || {};
+  const resolvedUrl = repoUrl || 'https://github.com/acube-ai/legacy-auth-service';
   const scanId = 'scan-' + Date.now();
 
   const scanData = {
     id: scanId,
-    repoUrl: repoUrl || 'https://github.com/acube-ai/demo-repo',
+    repoUrl: resolvedUrl,
     branch,
     createdAt: new Date().toISOString(),
     status: 'in_progress',
     activeAgentIndex: 0,
-    results: generateInspectionResult(repoUrl, sampleCode)
+    results: null,
+    error: null
   };
 
   scans.set(scanId, scanData);
-  res.status(202).json({ scanId, message: 'Scan initiated successfully' });
+  runInspectionPipeline(scanId, { repoUrl: resolvedUrl, branch, userKey, sampleCode });
+
+  res.status(202).json({ scanId, status: 'in_progress', message: 'Scan initiated successfully' });
 });
 
-// Get scan results
+// Get scan status & results
 app.get('/api/scan/:id', (req, res) => {
   const scan = scans.get(req.params.id);
   if (!scan) {

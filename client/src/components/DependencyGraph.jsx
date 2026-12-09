@@ -1,8 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Network, Info } from 'lucide-react';
 
 export default function DependencyGraph({ graphData }) {
   const [selectedNode, setSelectedNode] = useState(graphData?.nodes?.[0] || null);
+
+  useEffect(() => {
+    setSelectedNode(graphData?.nodes?.[0] || null);
+  }, [graphData]);
 
   const nodes = graphData?.nodes || [
     { id: '1', label: 'routes/auth.js', type: 'debt', complexity: 'High (18.2)', incoming: 8, outgoing: 12, x: 260, y: 150 },

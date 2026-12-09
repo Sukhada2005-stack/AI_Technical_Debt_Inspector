@@ -58,6 +58,7 @@ const PROVIDER_META = {
 
 export default function Workspaces({
   onLaunchInspect,
+  onOpenRefactorPilot,
   currentRepoUrl = '',
   currentUser = null,
   githubNotice = null,
@@ -121,11 +122,13 @@ export default function Workspaces({
   }, [githubNotice]);
 
   const lastSyncRef = useRef(0);
+  const pendingExternalSyncRef = useRef(null);
 
-  const loadProviderConnections = useCallback(async ({ silent = false } = {}) => {
+  const loadProviderConnections = useCallback(async ({ silent = false, sync = false } = {}) => {
     if (!silent) setIsLoadingConnection(true);
     try {
-      const res = await fetch(`/api/providers/connections?userKey=${encodeURIComponent(userKey)}`);
+      const syncParam = sync ? '&sync=1' : '';
+      const res = await fetch(`/api/providers/connections?userKey=${encodeURIComponent(userKey)}${syncParam}`);
       if (!res.ok) throw new Error('Failed to load Git provider connections.');
       const data = await res.json();
       if (data.configured) {
@@ -164,14 +167,29 @@ export default function Workspaces({
     loadProviderConnections();
   }, [loadProviderConnections]);
 
-  // Auto-sync live repository permissions when returning from GitHub/GitLab/Bitbucket settings
+  // Sync only when returning from an external provider configuration tab (e.g. "Configure on GitHub")
   useEffect(() => {
     if (!hasAnyConnection) return;
 
-    const handleReturnToTab = () => {
+    const handleReturnToTab = async () => {
       if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const pendingProvider = pendingExternalSyncRef.current;
+      if (!pendingProvider) return;
       if (Date.now() - lastSyncRef.current < 1500) return;
-      loadProviderConnections({ silent: true });
+
+      pendingExternalSyncRef.current = null;
+      lastSyncRef.current = Date.now();
+      try {
+        await fetch(`/api/providers/${pendingProvider}/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userKey })
+        });
+      } catch (err) {
+        console.warn(`[${pendingProvider} Return-Sync Warning]`, err);
+      } finally {
+        loadProviderConnections({ silent: true });
+      }
     };
 
     window.addEventListener('focus', handleReturnToTab);
@@ -180,7 +198,7 @@ export default function Workspaces({
       window.removeEventListener('focus', handleReturnToTab);
       document.removeEventListener('visibilitychange', handleReturnToTab);
     };
-  }, [hasAnyConnection, loadProviderConnections]);
+  }, [hasAnyConnection, userKey, loadProviderConnections]);
 
   // Group repositories by owner/workspace for a given provider (Render Accounts & Orgs panel)
   const getOwnerBreakdown = (provider) => {
@@ -350,12 +368,16 @@ export default function Workspaces({
     }
   };
 
-  // Launch Inspection in Dashboard (saves config first)
+  // Direct to repository's RefactorPilot space (saves config first)
   const handleTriggerInspection = async () => {
     if (!selectedRepo) return;
-    await handleSaveConfig();
-    if (onLaunchInspect) {
-      onLaunchInspect(selectedRepo.url, branch);
+    const savedRepo = await handleSaveConfig();
+    const targetRepo = savedRepo || selectedRepo;
+    setSelectedRepo(null);
+    if (onOpenRefactorPilot) {
+      onOpenRefactorPilot(targetRepo, branch);
+    } else if (onLaunchInspect) {
+      onLaunchInspect(targetRepo.url, branch);
     }
   };
 
@@ -536,6 +558,9 @@ export default function Workspaces({
                               }
                               target="_blank"
                               rel="noopener noreferrer"
+                              onClick={() => {
+                                pendingExternalSyncRef.current = credentialDetailProvider;
+                              }}
                               className="w-full px-2 py-1.5 rounded-lg hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs text-blue-600 dark:text-blue-400 flex items-center gap-2"
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
@@ -713,6 +738,9 @@ export default function Workspaces({
                           href={activeConnection.htmlUrl}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={() => {
+                            pendingExternalSyncRef.current = activeProviderView;
+                          }}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800/50 bg-blue-50 dark:bg-blue-950/30 text-xs font-mono text-blue-600 dark:text-blue-400 hover:underline"
                         >
                           <span>Configure on {PROVIDER_META[activeProviderView].label}</span>
@@ -742,6 +770,9 @@ export default function Workspaces({
                           href={githubConnection.htmlUrl || `https://github.com/settings/installations/${githubConnection.installationId}`}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={() => {
+                            pendingExternalSyncRef.current = 'github';
+                          }}
                           className="text-[11px] font-mono text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
                         >
                           <span>Modify repository access on GitHub</span>
@@ -987,8 +1018,12 @@ export default function Workspaces({
                           <button
                             type="button"
                             onClick={() => {
-                              handleSelectRepo(repo);
-                              if (onLaunchInspect) onLaunchInspect(repo.url, activeBranch);
+                              setSelectedRepo(null);
+                              if (onOpenRefactorPilot) {
+                                onOpenRefactorPilot(repo, activeBranch);
+                              } else if (onLaunchInspect) {
+                                onLaunchInspect(repo.url, activeBranch);
+                              }
                             }}
                             className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-violet-950/40 transition-all"
                           >

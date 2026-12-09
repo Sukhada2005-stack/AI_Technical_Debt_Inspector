@@ -14,7 +14,8 @@ export default function Dashboard({
   isScanning,
   onLoadDemo,
   activeStep,
-  scanResults
+  scanResults,
+  scanError
 }) {
   return (
     <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -30,6 +31,12 @@ export default function Dashboard({
         onLoadDemo={onLoadDemo}
       />
 
+      {scanError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-mono">
+          {scanError}
+        </div>
+      )}
+
       {/* Minimalist Circular SVG Data Gauges & Telemetry */}
       <MetricGauges results={scanResults} />
 
@@ -40,7 +47,7 @@ export default function Dashboard({
       <CodeDiffViewer diffData={scanResults?.codeDiff} />
 
       {/* Interactive Dependency Graph Visualizer */}
-      <DependencyGraph />
+      <DependencyGraph graphData={scanResults?.dependencyGraph} />
 
       {/* Clean Sleek Footer */}
       <footer className="border-t border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] py-6 text-center text-xs text-[#57606a] dark:text-slate-500 font-mono transition-colors">
