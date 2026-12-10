@@ -62,6 +62,16 @@ export default function App() {
     } else if (githubStatus === 'connected') {
       setCurrentView('workspaces');
       setGithubCallbackNotice({ type: 'success', message: 'GitHub App connected and repositories synced.' });
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('ai_debt_inspector_provider_sync');
+          ch.postMessage({ type: 'provider-synced', provider: 'github', ts: Date.now() });
+          ch.close();
+        }
+        localStorage.setItem('ai_debt_inspector_provider_sync_ts', JSON.stringify({ provider: 'github', ts: Date.now() }));
+      } catch {
+        // Ignore cross-tab notification errors
+      }
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (githubError) {
       setCurrentView('workspaces');
@@ -71,6 +81,16 @@ export default function App() {
       const label = provider === 'gitlab' ? 'GitLab' : provider === 'bitbucket' ? 'Bitbucket' : 'Git Provider';
       setCurrentView('workspaces');
       setGithubCallbackNotice({ type: 'success', message: `${label} connected and repositories synced.` });
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('ai_debt_inspector_provider_sync');
+          ch.postMessage({ type: 'provider-synced', provider, ts: Date.now() });
+          ch.close();
+        }
+        localStorage.setItem('ai_debt_inspector_provider_sync_ts', JSON.stringify({ provider, ts: Date.now() }));
+      } catch {
+        // Ignore cross-tab notification errors
+      }
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (provider && providerError) {
       setCurrentView('workspaces');

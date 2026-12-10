@@ -20,7 +20,10 @@ import {
   Unlink,
   ChevronDown,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Trash2,
+  Clock,
+  Archive
 } from 'lucide-react';
 
 function ProviderIcon({ provider, className = 'w-4 h-4' }) {
@@ -109,6 +112,15 @@ export default function Workspaces({
   // Connected repositories catalog (persisted in SQLite across all connected providers)
   const [repositories, setRepositories] = useState([]);
 
+  // External Public Git Repository & Archives state (persisted independently in SQLite)
+  const [publicRepoUrl, setPublicRepoUrl] = useState('');
+  const [isConnectingPublic, setIsConnectingPublic] = useState(false);
+  const [publicConnectError, setPublicConnectError] = useState(null);
+  const [archivedPublicRepos, setArchivedPublicRepos] = useState([]);
+  const [isLoadingArchives, setIsLoadingArchives] = useState(false);
+  const [deletingArchiveId, setDeletingArchiveId] = useState(null);
+  const workspaceRootRef = useRef(null);
+
   const githubConnection = providerConnections.github;
   const isGitHubConnected = Boolean(githubConnection);
   const connectedProviderKeys = ['github', 'gitlab', 'bitbucket'].filter((p) => Boolean(providerConnections[p]));
@@ -123,24 +135,22 @@ export default function Workspaces({
 
   const lastSyncRef = useRef(0);
   const pendingExternalSyncRef = useRef(null);
+  const returnSyncInFlightRef = useRef(false);
+  const repositoriesCountRef = useRef(0);
+  const delayedRecheckTimerRef = useRef(null);
 
-  const loadProviderConnections = useCallback(async ({ silent = false, sync = false } = {}) => {
-    if (!silent) setIsLoadingConnection(true);
-    try {
-      const syncParam = sync ? '&sync=1' : '';
-      const res = await fetch(`/api/providers/connections?userKey=${encodeURIComponent(userKey)}${syncParam}`);
-      if (!res.ok) throw new Error('Failed to load Git provider connections.');
-      const data = await res.json();
-      if (data.configured) {
-        setProviderConfigured(data.configured);
-      }
+  const applyConnectionsPayload = useCallback((data) => {
+    if (!data) return;
+    if (data.configured) {
+      setProviderConfigured(data.configured);
+    }
+    if (data.connections) {
       const nextConns = {
         github: data.connections?.github || null,
         gitlab: data.connections?.gitlab || null,
         bitbucket: data.connections?.bitbucket || null
       };
       setProviderConnections(nextConns);
-      setRepositories(Array.isArray(data.repositories) ? data.repositories : []);
 
       if (nextConns.github) {
         setPermissionScope(nextConns.github.repositorySelection === 'selected' ? 'select' : 'all');
@@ -154,41 +164,161 @@ export default function Workspaces({
         const first = ['github', 'gitlab', 'bitbucket'].find((p) => Boolean(nextConns[p]));
         return first || 'github';
       });
+    }
+    if (Array.isArray(data.repositories)) {
+      setRepositories(data.repositories);
+      repositoriesCountRef.current = data.repositories.length;
+    }
+    lastSyncRef.current = Date.now();
+  }, []);
 
-      lastSyncRef.current = Date.now();
+  const loadProviderConnections = useCallback(async ({ silent = false, sync = false } = {}) => {
+    if (!silent) setIsLoadingConnection(true);
+    try {
+      const syncParam = sync ? '&sync=1' : '';
+      const res = await fetch(`/api/providers/connections?userKey=${encodeURIComponent(userKey)}${syncParam}`);
+      if (!res.ok) throw new Error('Failed to load Git provider connections.');
+      const data = await res.json();
+      applyConnectionsPayload(data);
     } catch (err) {
       console.error('[Workspaces Providers Load Error]', err);
     } finally {
       if (!silent) setIsLoadingConnection(false);
     }
-  }, [userKey]);
+  }, [userKey, applyConnectionsPayload]);
 
   useEffect(() => {
     loadProviderConnections();
   }, [loadProviderConnections]);
 
-  // Sync only when returning from an external provider configuration tab (e.g. "Configure on GitHub")
+  const loadPublicRepositories = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setIsLoadingArchives(true);
+    try {
+      const res = await fetch(`/api/public-repositories?userKey=${encodeURIComponent(userKey)}`);
+      if (!res.ok) throw new Error('Failed to load public repository archives.');
+      const data = await res.json();
+      setArchivedPublicRepos(Array.isArray(data.repositories) ? data.repositories : []);
+    } catch (err) {
+      console.error('[Public Archives Load Error]', err);
+    } finally {
+      if (!silent) setIsLoadingArchives(false);
+    }
+  }, [userKey]);
+
+  useEffect(() => {
+    loadPublicRepositories();
+  }, [loadPublicRepositories]);
+
+  useEffect(() => {
+    if (activeTab === 'public-repo') {
+      loadPublicRepositories({ silent: true });
+    }
+  }, [activeTab, loadPublicRepositories]);
+
+  // Refresh public archives silently whenever Workspaces becomes visible again (e.g. returning from RefactorPilot)
+  useEffect(() => {
+    const el = workspaceRootRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    let wasHidden = false;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) {
+          wasHidden = true;
+        } else if (wasHidden) {
+          wasHidden = false;
+          loadPublicRepositories({ silent: true });
+        }
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [loadPublicRepositories]);
+
+  // Listen for instant cross-tab OAuth/App installation completions from the redirected tab
+  useEffect(() => {
+    const onExternalCallbackDone = () => {
+      pendingExternalSyncRef.current = null;
+      loadProviderConnections({ silent: true });
+    };
+
+    let channel = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('ai_debt_inspector_provider_sync');
+        channel.onmessage = (event) => {
+          if (event?.data?.type === 'provider-synced') {
+            onExternalCallbackDone();
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    const onStorage = (e) => {
+      if (e.key === 'ai_debt_inspector_provider_sync_ts') {
+        onExternalCallbackDone();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      if (channel) channel.close();
+      window.removeEventListener('storage', onStorage);
+      if (delayedRecheckTimerRef.current) {
+        clearTimeout(delayedRecheckTimerRef.current);
+      }
+    };
+  }, [loadProviderConnections]);
+
+  // Sync immediately in a single roundtrip when returning from an external provider configuration tab
   useEffect(() => {
     if (!hasAnyConnection) return;
+
+    const runSingleRoundtripSync = async (provider, previousCount) => {
+      const res = await fetch(`/api/providers/${provider}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userKey })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.repositories) {
+        applyConnectionsPayload(data);
+        return data.repositories.length;
+      }
+      await loadProviderConnections({ silent: true });
+      return previousCount;
+    };
 
     const handleReturnToTab = async () => {
       if (document.visibilityState && document.visibilityState !== 'visible') return;
       const pendingProvider = pendingExternalSyncRef.current;
-      if (!pendingProvider) return;
-      if (Date.now() - lastSyncRef.current < 1500) return;
+      if (!pendingProvider || returnSyncInFlightRef.current) return;
 
       pendingExternalSyncRef.current = null;
-      lastSyncRef.current = Date.now();
+      returnSyncInFlightRef.current = true;
+      setIsSyncing(true);
+      const countBefore = repositoriesCountRef.current;
+
       try {
-        await fetch(`/api/providers/${pendingProvider}/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userKey })
-        });
+        const countAfter = await runSingleRoundtripSync(pendingProvider, countBefore);
+        // GitHub's /installation/repositories cache can lag ~1s right after clicking Save; do one quiet follow-up sync if unchanged
+        if (pendingProvider === 'github' && countAfter === countBefore) {
+          if (delayedRecheckTimerRef.current) clearTimeout(delayedRecheckTimerRef.current);
+          delayedRecheckTimerRef.current = setTimeout(async () => {
+            try {
+              await runSingleRoundtripSync('github', countAfter);
+            } catch {
+              // Ignore silent follow-up error
+            }
+          }, 1400);
+        }
       } catch (err) {
         console.warn(`[${pendingProvider} Return-Sync Warning]`, err);
-      } finally {
         loadProviderConnections({ silent: true });
+      } finally {
+        returnSyncInFlightRef.current = false;
+        setIsSyncing(false);
       }
     };
 
@@ -198,7 +328,7 @@ export default function Workspaces({
       window.removeEventListener('focus', handleReturnToTab);
       document.removeEventListener('visibilitychange', handleReturnToTab);
     };
-  }, [hasAnyConnection, userKey, loadProviderConnections]);
+  }, [hasAnyConnection, userKey, applyConnectionsPayload, loadProviderConnections]);
 
   // Group repositories by owner/workspace for a given provider (Render Accounts & Orgs panel)
   const getOwnerBreakdown = (provider) => {
@@ -253,7 +383,11 @@ export default function Workspaces({
         await loadProviderConnections({ silent: true });
         throw new Error(data.error || `Failed to sync repositories from ${PROVIDER_META[provider].label}.`);
       }
-      await loadProviderConnections({ silent: true });
+      if (data.repositories) {
+        applyConnectionsPayload(data);
+      } else {
+        await loadProviderConnections({ silent: true });
+      }
       setStatusFeedback({
         type: 'success',
         message: `Synced ${data.connection?.repos?.length || 0} repositories from ${PROVIDER_META[provider].label}.`
@@ -368,6 +502,65 @@ export default function Workspaces({
     }
   };
 
+  // Connect & inspect an external public repository URL (stored in DB, opens RefactorPilot)
+  const handleConnectPublicRepo = async (e) => {
+    if (e) e.preventDefault();
+    const trimmed = publicRepoUrl.trim();
+    if (!trimmed) {
+      setPublicConnectError('Please enter a valid public GitHub, GitLab, or Bitbucket repository URL.');
+      return;
+    }
+
+    setIsConnectingPublic(true);
+    setPublicConnectError(null);
+    try {
+      const res = await fetch('/api/public-repositories/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userKey, repoUrl: trimmed })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.repository) {
+        throw new Error(data.error || 'Could not inspect this public repository URL.');
+      }
+      setPublicRepoUrl('');
+      if (onOpenRefactorPilot) {
+        onOpenRefactorPilot(data.repository, data.repository.defaultBranch || 'main');
+      } else if (onLaunchInspect) {
+        onLaunchInspect(data.repository.url, data.repository.defaultBranch || 'main');
+      }
+    } catch (err) {
+      setPublicConnectError(err.message);
+    } finally {
+      setIsConnectingPublic(false);
+    }
+  };
+
+  // Delete an archived public repository card and discard all its DB reviews
+  const handleDeletePublicArchive = async (repoId) => {
+    setDeletingArchiveId(repoId);
+    setStatusFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/public-repositories/${encodeURIComponent(repoId)}?userKey=${encodeURIComponent(userKey)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete archived public repository.');
+      }
+      if (Array.isArray(data.repositories)) {
+        setArchivedPublicRepos(data.repositories);
+      } else {
+        setArchivedPublicRepos((prev) => prev.filter((r) => r.id !== repoId));
+      }
+    } catch (err) {
+      setPublicConnectError(err.message);
+    } finally {
+      setDeletingArchiveId(null);
+    }
+  };
+
   // Direct to repository's RefactorPilot space (saves config first)
   const handleTriggerInspection = async () => {
     if (!selectedRepo) return;
@@ -382,7 +575,7 @@ export default function Workspaces({
   };
 
   return (
-    <div className="flex-1 bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] p-4 sm:p-6 lg:p-8 overflow-y-auto transition-colors duration-200">
+    <div ref={workspaceRootRef} className="flex-1 bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] p-4 sm:p-6 lg:p-8 overflow-y-auto transition-colors duration-200">
       <div className="max-w-7xl mx-auto space-y-6">
         
         {/* Page Header */}
@@ -1042,40 +1235,211 @@ export default function Workspaces({
           </div>
         )}
 
-        {/* Tab 2: Public Git Repository URL */}
+        {/* Tab 2: Public Git Repository URL & Public Repository Archives */}
         {activeTab === 'public-repo' && (
-          <div className="p-6 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] shadow-xl space-y-4 max-w-2xl">
-            <h2 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
-              Connect Public Git Repository
-            </h2>
-            <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans">
-              Directly inspect any open-source GitHub, GitLab, or Bitbucket repository without installing the app.
-            </p>
+          <div className="space-y-6">
+            <div className="p-6 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] shadow-xl space-y-4 max-w-2xl">
+              <h2 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
+                Connect Public Git Repository
+              </h2>
+              <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans leading-relaxed">
+                Directly inspect any public GitHub, GitLab, or Bitbucket repository using its normal URL or <code>.git</code> clone URL—without forking, cloning locally, or installing the app.
+              </p>
 
-            <div className="space-y-3">
-              <label className="block text-xs font-mono font-medium text-slate-300">
-                Public Repository Clone URL
-              </label>
-              <div className="relative">
-                <Github className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  placeholder="https://github.com/owner/repository"
-                  defaultValue="https://github.com/acube-ai/legacy-auth-service"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-slate-100 placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors"
-                />
-              </div>
+              {publicConnectError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-xs font-mono text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{publicConnectError}</span>
+                </div>
+              )}
 
-              <div className="flex justify-end pt-2">
+              <form onSubmit={handleConnectPublicRepo} className="space-y-3">
+                <label className="block text-xs font-mono font-medium text-[#24292f] dark:text-slate-300">
+                  Public Repository URL or Clone URL
+                </label>
+                <div className="relative">
+                  <Globe className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={publicRepoUrl}
+                    onChange={(e) => {
+                      setPublicRepoUrl(e.target.value);
+                      if (publicConnectError) setPublicConnectError(null);
+                    }}
+                    placeholder="https://github.com/owner/repository (or .git clone URL)"
+                    disabled={isConnectingPublic}
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-[#24292f] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:border-violet-500 transition-colors disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="submit"
+                    disabled={isConnectingPublic}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-blue-950/20 disabled:opacity-60"
+                  >
+                    {isConnectingPublic ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Connecting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 fill-white" />
+                        <span>Connect & Inspect Repository</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            {/* Public repository Archives */}
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Archive className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h3 className="text-base font-bold text-[#24292f] dark:text-white font-sans">
+                    Public repository Archives
+                  </h3>
+                  <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-[#eaeef2] dark:bg-slate-800 text-[#24292f] dark:text-slate-300 border border-[#d0d7de] dark:border-slate-700">
+                    {archivedPublicRepos.length} {archivedPublicRepos.length === 1 ? 'Repo' : 'Repos'}
+                  </span>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => onLaunchInspect && onLaunchInspect('https://github.com/acube-ai/legacy-auth-service', 'main')}
-                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-violet-900/40"
+                  onClick={() => loadPublicRepositories()}
+                  disabled={isLoadingArchives}
+                  className="inline-flex items-center gap-1.5 self-start sm:self-auto px-3 py-1.5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-[#f6f8fa] dark:bg-[#161b22] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-mono text-[#24292f] dark:text-slate-200 transition-colors disabled:opacity-50"
                 >
-                  <Play className="w-3.5 h-3.5 fill-white" />
-                  <span>Connect & Inspect Repository</span>
+                  <RefreshCw className={`w-3 h-3 ${isLoadingArchives ? 'animate-spin' : ''}`} />
+                  <span>Refresh Archives</span>
                 </button>
               </div>
+
+              {isLoadingArchives && archivedPublicRepos.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-center text-xs font-mono text-[#57606a] dark:text-slate-400">
+                  Loading archived public repositories...
+                </div>
+              ) : archivedPublicRepos.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-dashed border-[#d0d7de] dark:border-[#30363d] text-center space-y-2">
+                  <Globe className="w-6 h-6 mx-auto text-[#57606a] dark:text-slate-400" />
+                  <p className="text-sm font-semibold text-[#24292f] dark:text-white font-sans">
+                    No reviewed public repositories in archives yet
+                  </p>
+                  <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans max-w-md mx-auto">
+                    Connect a public repository URL above and run a branch or pull request review—it will be saved here for instant access.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {archivedPublicRepos.map((repo) => {
+                    const isDeleting = deletingArchiveId === repo.id;
+                    const activeBranch = repo.latestBranch || repo.defaultBranch || 'main';
+                    const formattedDate = repo.lastReviewedAt
+                      ? new Date(repo.lastReviewedAt).toLocaleDateString(undefined, {
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric'
+                        })
+                      : '';
+
+                    return (
+                      <div
+                        key={repo.id}
+                        className="p-5 rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] hover:border-slate-400 dark:hover:border-slate-600 transition-all flex flex-col justify-between group"
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <ProviderIcon provider={repo.provider || 'github'} className="w-4 h-4 shrink-0 text-[#24292f] dark:text-slate-300" />
+                              <a
+                                href={repo.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-sm font-bold text-[#24292f] dark:text-white font-mono hover:text-blue-600 dark:hover:text-blue-400 transition-colors flex items-center gap-1.5 truncate"
+                              >
+                                <span className="truncate">{repo.fullName}</span>
+                                <ExternalLink className="w-3 h-3 text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                              </a>
+                            </div>
+
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1 shrink-0">
+                              <Globe className="w-2.5 h-2.5" /> Public
+                            </span>
+                          </div>
+
+                          <p className="text-xs text-[#57606a] dark:text-slate-400 font-sans line-clamp-2 leading-relaxed">
+                            {repo.description}
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono text-[#57606a] dark:text-slate-400">
+                            <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-[#d0d7de] dark:border-slate-800 text-[#24292f] dark:text-slate-300">
+                              <span className="w-1.5 h-1.5 rounded-full bg-violet-400"></span>
+                              {repo.language || 'Unknown'}
+                            </span>
+
+                            <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-[#d0d7de] dark:border-slate-800 text-[#24292f] dark:text-slate-300">
+                              <GitBranch className="w-3 h-3 text-cyan-500 dark:text-cyan-400" />
+                              {activeBranch}
+                            </span>
+
+                            <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                              {repo.branchReviewsCount || 0} Branch • {repo.prReviewsCount || 0} PR Review(s)
+                            </span>
+
+                            {typeof repo.latestHealthScore === 'number' && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                                Health: {repo.latestHealthScore}/100
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="mt-5 pt-3 border-t border-[#d0d7de] dark:border-slate-800/80 flex items-center justify-between gap-2">
+                          <div className="text-[10px] font-mono text-[#57606a] dark:text-slate-400 flex items-center gap-1">
+                            {formattedDate && (
+                              <>
+                                <Clock className="w-3 h-3" />
+                                <span>Reviewed {formattedDate}</span>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 ml-auto">
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePublicArchive(repo.id)}
+                              disabled={isDeleting}
+                              title="Delete repository archive and discard stored reviews"
+                              className="px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/20 hover:bg-rose-100 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{isDeleting ? 'Deleting...' : 'Delete'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onOpenRefactorPilot) {
+                                  onOpenRefactorPilot(repo, activeBranch);
+                                } else if (onLaunchInspect) {
+                                  onLaunchInspect(repo.url, activeBranch);
+                                }
+                              }}
+                              className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-violet-950/40 transition-all"
+                            >
+                              <Play className="w-3 h-3 text-white fill-white" />
+                              <span>Inspect</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}

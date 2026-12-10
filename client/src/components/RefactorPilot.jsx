@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
@@ -13,6 +14,7 @@ import {
   Copy,
   ExternalLink,
   FileCode2,
+  FileWarning,
   FolderGit2,
   GitBranch,
   GitCommitHorizontal,
@@ -22,6 +24,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  Wrench,
   X
 } from 'lucide-react';
 
@@ -95,6 +98,7 @@ function DebtReviewReportView({
   selectedCritiqueIdx,
   onSelectCritiqueIdx,
   activeCritique,
+  fileDecisions = {},
   renderDiffFooter
 }) {
   const [promptExpanded, setPromptExpanded] = useState(true);
@@ -297,25 +301,38 @@ function DebtReviewReportView({
             <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e] mr-1">
               Flagged Files ({critiques.length}):
             </span>
-            {critiques.map((item, idx) => (
-              <button
-                key={item.filePath}
-                type="button"
-                onClick={() => onSelectCritiqueIdx(idx)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-mono border transition-colors inline-flex items-center gap-1.5 ${
-                  idx === selectedCritiqueIdx
-                    ? 'bg-blue-50 dark:bg-blue-900/30 border-blue-400 dark:border-blue-600 text-blue-700 dark:text-blue-300 font-semibold'
-                    : 'bg-[#f6f8fa] dark:bg-[#161b22] border-[#d0d7de] dark:border-[#30363d] text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-white'
-                }`}
-              >
-                <span>{item.filePath}</span>
-                {item.isPrChanged && (
-                  <span className="text-[9px] px-1 rounded bg-violet-500/20 text-violet-700 dark:text-violet-300">
-                    PR
-                  </span>
-                )}
-              </button>
-            ))}
+            {critiques.map((item, idx) => {
+              const fileDecision = fileDecisions?.[item.filePath]?.status;
+              return (
+                <button
+                  key={item.filePath}
+                  type="button"
+                  onClick={() => onSelectCritiqueIdx(idx)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono border transition-colors inline-flex items-center gap-1.5 ${
+                    idx === selectedCritiqueIdx
+                      ? 'bg-blue-50 dark:bg-blue-900/30 border-blue-400 dark:border-blue-600 text-blue-700 dark:text-blue-300 font-semibold'
+                      : fileDecision === 'applied'
+                      ? 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-400/60 dark:border-emerald-700/60 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-[#f6f8fa] dark:bg-[#161b22] border-[#d0d7de] dark:border-[#30363d] text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-white'
+                  }`}
+                >
+                  {fileDecision === 'applied' && (
+                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  )}
+                  <span>{item.filePath}</span>
+                  {fileDecision === 'skipped' && (
+                    <span className="text-[9px] px-1 rounded bg-slate-500/15 text-[#57606a] dark:text-[#8b949e]">
+                      Skipped
+                    </span>
+                  )}
+                  {item.isPrChanged && (
+                    <span className="text-[9px] px-1 rounded bg-violet-500/20 text-violet-700 dark:text-violet-300">
+                      PR
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           {/* 3. Actual Critique Section */}
@@ -618,12 +635,12 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
   const [report, setReport] = useState(null);
   const [selectedCritiqueIdx, setSelectedCritiqueIdx] = useState(0);
 
-  // Repo Commit Changes popover state
-  const [commitPopoverOpen, setCommitPopoverOpen] = useState(false);
+  // Repo Apply / Continue + Bottom Batch Commit state
+  const [repoFileDecisions, setRepoFileDecisions] = useState({}); // { [filePath]: { status: 'applied' | 'skipped', content?: string } }
   const [commitTitle, setCommitTitle] = useState('');
-  const [commitDescription, setCommitDescription] = useState('');
   const [isCommitting, setIsCommitting] = useState(false);
   const [commitFeedback, setCommitFeedback] = useState(null);
+  const repoCommitInputRef = useRef(null);
 
   // ==================== TAB 2: PULL REQUEST DEBT REVIEW STATE ====================
   const [prBranch, setPrBranch] = useState(defaultBranch);
@@ -645,6 +662,15 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
   const [prInputContext, setPrInputContext] = useState('');
   const [isCreatingPr, setIsCreatingPr] = useState(false);
   const [makePrFeedback, setMakePrFeedback] = useState(null);
+
+  // ==================== TAB 3: SUMMARY HEALTH INDEX STATE ====================
+  const [summaryMode, setSummaryMode] = useState('branch'); // 'branch' | 'pr'
+  const [summaryData, setSummaryData] = useState({ branches: [], pullRequests: [] });
+  const [isLoadingSummary, setIsLoadingSummary] = useState(false);
+  const [summaryError, setSummaryError] = useState(null);
+  const [selectedSummaryBranchId, setSelectedSummaryBranchId] = useState(defaultBranch);
+  const [selectedSummaryPrId, setSelectedSummaryPrId] = useState('');
+  const [activeKpi, setActiveKpi] = useState('duplication'); // 'duplication' | 'maintainability' | 'security' | 'oversized'
 
   const repoPollAbortRef = useRef(false);
   const prPollAbortRef = useRef(false);
@@ -687,18 +713,175 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
     loadBranches();
   }, [loadBranches]);
 
+  // -------------------- TAB 3: SUMMARY HEALTH INDEX LOGIC --------------------
+  const loadSummaryMetrics = useCallback(async () => {
+    if (!repo?.url) return;
+    setIsLoadingSummary(true);
+    setSummaryError(null);
+    try {
+      const qs = new URLSearchParams({
+        userKey,
+        provider: repoProvider,
+        repoId,
+        repoFullName: repoTitle,
+        repoUrl: repo.url
+      });
+      const res = await fetch(`/api/refactor-pilot/summary?${qs.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to load summary health metrics.');
+      }
+      const branchList = Array.isArray(data.branches) ? data.branches : [];
+      const prList = Array.isArray(data.pullRequests) ? data.pullRequests : [];
+      setSummaryData({ branches: branchList, pullRequests: prList });
+
+      setSelectedSummaryBranchId((prev) => {
+        if (prev && branchList.some((b) => b.id === prev)) return prev;
+        const firstReviewed = branchList.find((b) => b.reviewed);
+        return (firstReviewed || branchList[0])?.id || '';
+      });
+
+      setSelectedSummaryPrId((prev) => {
+        if (prev && prList.some((p) => p.id === prev)) return prev;
+        const firstReviewed = prList.find((p) => p.reviewed);
+        return (firstReviewed || prList[0])?.id || '';
+      });
+    } catch (err) {
+      setSummaryError(err.message || 'Could not load codebase summary metrics.');
+    } finally {
+      setIsLoadingSummary(false);
+    }
+  }, [repo?.url, userKey, repoProvider, repoId, repoTitle]);
+
+  useEffect(() => {
+    if (activeTab === 'summary') {
+      loadSummaryMetrics();
+    }
+  }, [activeTab, loadSummaryMetrics]);
+
+  const KPI_CONFIG = useMemo(
+    () => [
+      {
+        id: 'duplication',
+        label: 'Code Duplication Rate',
+        field: 'duplicationPct',
+        icon: Copy,
+        lowerIsBetter: true,
+        benchmarkText: 'Lower is better (< 3%)',
+        colorClass: 'text-cyan-600 dark:text-cyan-400',
+        strokeHex: '#06b6d4',
+        describe: (m) =>
+          `${m.duplicatedLinesCount ?? 0} / ${m.totalNormalizedLines ?? 0} normalized lines duplicated • Benchmark < 3%`
+      },
+      {
+        id: 'maintainability',
+        label: 'Maintainability',
+        field: 'maintainabilityPct',
+        icon: Wrench,
+        lowerIsBetter: false,
+        benchmarkText: 'Higher is better',
+        colorClass: 'text-blue-600 dark:text-[#58a6ff]',
+        strokeHex: '#3b82f6',
+        describe: (m) =>
+          `${m.filesLe800 ?? 0} / ${m.totalFiles ?? 0} files ≤ 800 lines • Avg with (100 - ${m.duplicationPct ?? 0}% dup)`
+      },
+      {
+        id: 'security',
+        label: 'Security',
+        field: 'securityPct',
+        icon: ShieldCheck,
+        lowerIsBetter: false,
+        benchmarkText: 'Higher is better',
+        colorClass: 'text-emerald-600 dark:text-emerald-400',
+        strokeHex: '#10b981',
+        describe: (m) =>
+          `Critical: ${m.severityCounts?.critical ?? 0} • High: ${m.severityCounts?.high ?? 0} • Moderate: ${
+            m.severityCounts?.moderate ?? 0
+          } • Low: ${m.severityCounts?.low ?? 0}`
+      },
+      {
+        id: 'oversized',
+        label: 'Oversized files',
+        field: 'oversizedSharePct',
+        icon: FileWarning,
+        lowerIsBetter: false,
+        benchmarkText: 'Higher share ≤ 700L is better',
+        colorClass: 'text-violet-600 dark:text-violet-400',
+        strokeHex: '#8b5cf6',
+        describe: (m) =>
+          `${m.oversizedCount ?? 0} oversized file(s) (> 700 lines) • ${m.filesLe700 ?? 0} / ${m.totalFiles ?? 0} files ≤ 700 lines`
+      }
+    ],
+    []
+  );
+
+  const summaryItemsList = summaryMode === 'branch' ? summaryData.branches : summaryData.pullRequests;
+  const activeSummaryId = summaryMode === 'branch' ? selectedSummaryBranchId : selectedSummaryPrId;
+  const activeSummaryItem =
+    summaryItemsList.find((item) => item.id === activeSummaryId) || summaryItemsList[0] || null;
+  const activeKpiMeta = KPI_CONFIG.find((k) => k.id === activeKpi) || KPI_CONFIG[0];
+
+  const resolveKpiDisplay = useCallback((metrics, field) => {
+    if (!metrics?.current) return null;
+    const curr = metrics.current;
+    const prev = metrics.previous || curr;
+    const post = metrics.postRefactor || curr;
+    const currentRaw = Number(curr[field] ?? 0);
+
+    if (metrics.hasHistoricalRun) {
+      const olderPct = Number(prev[field] ?? currentRaw);
+      const improvedPct = currentRaw;
+      return { olderPct, improvedPct, displayMetrics: curr };
+    }
+
+    const olderPct = currentRaw;
+    const improvedPct = Number(post[field] ?? currentRaw);
+    return { olderPct, improvedPct, displayMetrics: post };
+  }, []);
+
+  const gaugeStats = useMemo(() => {
+    const resolved = resolveKpiDisplay(activeSummaryItem?.metrics, activeKpiMeta.field);
+    if (!resolved) {
+      return {
+        hasMetrics: false,
+        improvedPct: 0,
+        olderPct: 0,
+        detailText: 'No review has been generated for this item yet.',
+        deltaText: 'Run a review first to compute live KPI percentages.'
+      };
+    }
+
+    const { olderPct, improvedPct, displayMetrics } = resolved;
+    const deltaLabel =
+      olderPct > improvedPct
+        ? `Reduced from ${olderPct}% to ${improvedPct}%`
+        : olderPct < improvedPct
+        ? `Improved from ${olderPct}% to ${improvedPct}%`
+        : `Reduced from ${olderPct}% to ${improvedPct}%`;
+
+    const hasHistoricalRun = Boolean(activeSummaryItem?.metrics?.hasHistoricalRun);
+
+    return {
+      hasMetrics: true,
+      improvedPct: Math.min(100, Math.max(0, improvedPct)),
+      olderPct,
+      hasHistoricalRun,
+      detailText: activeKpiMeta.describe(displayMetrics),
+      deltaText: hasHistoricalRun
+        ? `${deltaLabel} (previous review → latest review)`
+        : `${deltaLabel}${olderPct !== improvedPct ? ' (previous baseline → after fixes)' : ' (baseline)'}`
+    };
+  }, [activeSummaryItem, activeKpiMeta, resolveKpiDisplay]);
+
   // -------------------- TAB 1: REPO DEBT REVIEW LOGIC --------------------
   // Reports in Repository Debt Review are generated freshly only when the user clicks "Begin Review"
   const activeRepoCritique = (report?.critiques || [])[selectedCritiqueIdx] || (report?.critiques || [])[0] || null;
 
-  useEffect(() => {
-    if (activeRepoCritique) {
-      setCommitTitle(`Refactor ${activeRepoCritique.filePath} to resolve technical debt`);
-      setCommitDescription('');
-      setCommitPopoverOpen(false);
-      setCommitFeedback(null);
-    }
-  }, [activeRepoCritique?.filePath]);
+  const appliedRepoFilesList = useMemo(() => {
+    return Object.entries(repoFileDecisions)
+      .filter(([, v]) => v?.status === 'applied' && typeof v.content === 'string')
+      .map(([filePath, v]) => ({ filePath, content: v.content }));
+  }, [repoFileDecisions]);
 
   const handleBeginRepoReview = async () => {
     if (!repo?.url || isReviewing) return;
@@ -708,7 +891,8 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
 
     setReviewError(null);
     setCommitFeedback(null);
-    setCommitPopoverOpen(false);
+    setRepoFileDecisions({});
+    setCommitTitle('');
     setIsFadingOut(false);
     setIsReviewing(true);
     setReviewStageLabel('Stage 1: Fetching branch source files & running local AST/secret scan...');
@@ -766,14 +950,52 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
     }
   };
 
+  const advanceFlaggedFileOrFocusCommit = (totalCount) => {
+    if (selectedCritiqueIdx + 1 < totalCount) {
+      setSelectedCritiqueIdx(selectedCritiqueIdx + 1);
+      return;
+    }
+    setTimeout(() => {
+      if (repoCommitInputRef.current) {
+        repoCommitInputRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (!repoCommitInputRef.current.disabled) {
+          repoCommitInputRef.current.focus();
+        }
+      }
+    }, 60);
+  };
+
+  const handleApplyRepoChange = (critiqueItem) => {
+    if (!critiqueItem) return;
+    setRepoFileDecisions((prev) => ({
+      ...prev,
+      [critiqueItem.filePath]: { status: 'applied', content: critiqueItem.refactoredCode }
+    }));
+    setCommitFeedback(null);
+    advanceFlaggedFileOrFocusCommit((report?.critiques || []).length);
+  };
+
+  const handleContinueWithoutApplyingRepo = (critiqueItem) => {
+    if (!critiqueItem) return;
+    setRepoFileDecisions((prev) => ({
+      ...prev,
+      [critiqueItem.filePath]: { status: 'skipped' }
+    }));
+    setCommitFeedback(null);
+    advanceFlaggedFileOrFocusCommit((report?.critiques || []).length);
+  };
+
   const handleCommitRepoChanges = async () => {
-    if (!activeRepoCritique || !repo?.url || isCommitting) return;
+    if (appliedRepoFilesList.length === 0 || !repo?.url || isCommitting) return;
     setIsCommitting(true);
     setCommitFeedback(null);
     try {
-      const fullMessage = commitDescription.trim()
-        ? `${commitTitle.trim() || `Refactor ${activeRepoCritique.filePath}`}\n\n${commitDescription.trim()}`
-        : commitTitle.trim() || `Refactor ${activeRepoCritique.filePath}`;
+      const targetBranchName = report?.branch || selectedBranch;
+      const defaultMsg =
+        appliedRepoFilesList.length === 1
+          ? `Refactor ${appliedRepoFilesList[0].filePath} to resolve technical debt`
+          : `Refactor ${appliedRepoFilesList.length} flagged files on ${targetBranchName} to resolve technical debt`;
+      const fullMessage = commitTitle.trim() || defaultMsg;
 
       const res = await fetch('/api/refactor-pilot/commit', {
         method: 'POST',
@@ -784,30 +1006,31 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
           repoId,
           repoFullName: repoTitle,
           repoUrl: repo.url,
-          branch: report?.branch || selectedBranch,
-          filePath: activeRepoCritique.filePath,
-          content: activeRepoCritique.refactoredCode,
+          branch: targetBranchName,
+          fileModifications: appliedRepoFilesList,
           commitMessage: fullMessage
         })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to commit changes to repository.');
 
+      const committedSet = new Set(appliedRepoFilesList.map((f) => f.filePath));
       setReport((prev) => {
         if (!prev?.critiques) return prev;
         return {
           ...prev,
-          critiques: prev.critiques.map((c, idx) =>
-            idx === selectedCritiqueIdx
+          critiques: prev.critiques.map((c) =>
+            committedSet.has(c.filePath)
               ? { ...c, committedSha: data.commit?.commitSha, committedUrl: data.commit?.commitUrl }
               : c
           )
         };
       });
-      setCommitPopoverOpen(false);
+      setRepoFileDecisions({});
+      setCommitTitle('');
       setCommitFeedback({
         type: 'success',
-        message: `Committed ${activeRepoCritique.filePath} to branch "${report?.branch || selectedBranch}".`,
+        message: `Committed ${appliedRepoFilesList.length} applied file(s) to branch "${targetBranchName}".`,
         commitSha: data.commit?.commitSha,
         commitUrl: data.commit?.commitUrl
       });
@@ -1126,8 +1349,9 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
                       setSelectedBranch(e.target.value);
                       setReport(null);
                       setReviewError(null);
+                      setRepoFileDecisions({});
+                      setCommitTitle('');
                       setCommitFeedback(null);
-                      setCommitPopoverOpen(false);
                     }}
                     disabled={isReviewing}
                     className="w-full appearance-none pl-3 pr-8 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs sm:text-sm font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 disabled:opacity-60"
@@ -1183,13 +1407,86 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
             {isReviewing && <ReviewLoadingCard stageLabel={reviewStageLabel} isFadingOut={isFadingOut} />}
 
             {!isReviewing && report && (
-              <DebtReviewReportView
-                report={report}
-                selectedCritiqueIdx={selectedCritiqueIdx}
-                onSelectCritiqueIdx={setSelectedCritiqueIdx}
-                activeCritique={activeRepoCritique}
-                renderDiffFooter={(critique) => (
-                  <div className="px-5 py-3.5 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-[#d0d7de] dark:border-[#30363d] space-y-3">
+              <div className="space-y-6">
+                <DebtReviewReportView
+                  report={report}
+                  selectedCritiqueIdx={selectedCritiqueIdx}
+                  onSelectCritiqueIdx={setSelectedCritiqueIdx}
+                  activeCritique={activeRepoCritique}
+                  fileDecisions={repoFileDecisions}
+                  renderDiffFooter={(critique) => {
+                    const decision = repoFileDecisions[critique.filePath];
+                    const totalFlagged = (report.critiques || []).length;
+                    return (
+                      <div className="px-5 py-3.5 bg-[#f6f8fa] dark:bg-[#161b22] border-t border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs font-mono text-[#57606a] dark:text-[#8b949e] flex flex-wrap items-center gap-2">
+                          <span>
+                            Target Branch: <strong className="text-[#24292f] dark:text-white">{report.branch}</strong>
+                            <span className="ml-2">({selectedCritiqueIdx + 1} / {totalFlagged})</span>
+                          </span>
+                          {decision?.status === 'applied' && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-semibold">
+                              Applied to File ({appliedRepoFilesList.length} queued)
+                            </span>
+                          )}
+                          {decision?.status === 'skipped' && (
+                            <span className="px-2 py-0.5 rounded bg-slate-500/15 text-[#57606a] dark:text-slate-300 border border-slate-500/30">
+                              Kept Original (Skipped)
+                            </span>
+                          )}
+                          {critique.committedSha && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              • Committed ({critique.committedSha.slice(0, 7)})
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!critique.hasChanges || isCommitting}
+                            onClick={() => handleApplyRepoChange(critique)}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                              decision?.status === 'applied'
+                                ? 'bg-[#238636] text-white ring-2 ring-emerald-400/50'
+                                : 'bg-[#238636] hover:bg-[#2ea043] text-white'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Apply Changes</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isCommitting}
+                            onClick={() => handleContinueWithoutApplyingRepo(critique)}
+                            className="px-3.5 py-2 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#0d1117] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-semibold text-[#24292f] dark:text-[#c9d1d9] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                          >
+                            <span>Continue without applying</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }}
+                />
+
+                {/* Bottom Commit Bar Below Entire Branch Review Report */}
+                {(report.critiques || []).length > 0 && (
+                  <section className="rounded-xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] p-5 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <GitCommitHorizontal className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                        <h3 className="text-sm font-bold text-[#24292f] dark:text-white font-sans">
+                          Commit Applied Changes to <code className="font-mono text-blue-600 dark:text-[#58a6ff]">{report.branch}</code>
+                        </h3>
+                      </div>
+                      <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+                        {appliedRepoFilesList.length > 0
+                          ? `${appliedRepoFilesList.length} file(s) staged: ${appliedRepoFilesList.map((f) => f.filePath).join(', ')}`
+                          : 'No files applied yet — click "Apply Changes" on flagged files above'}
+                      </span>
+                    </div>
+
                     {commitFeedback && (
                       <div
                         className={`p-3 rounded-lg text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2 border ${
@@ -1204,95 +1501,52 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
                             href={commitFeedback.commitUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="underline font-semibold shrink-0"
+                            className="underline font-semibold shrink-0 inline-flex items-center gap-1"
                           >
-                            View Commit {commitFeedback.commitSha ? `(${commitFeedback.commitSha.slice(0, 7)})` : ''}
+                            <span>View Commit {commitFeedback.commitSha ? `(${commitFeedback.commitSha.slice(0, 7)})` : ''}</span>
+                            <ExternalLink className="w-3 h-3" />
                           </a>
                         )}
                       </div>
                     )}
 
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <span className="text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
-                        Target Branch: <strong className="text-[#24292f] dark:text-white">{report.branch}</strong>
-                        {critique.committedSha && (
-                          <span className="ml-2 text-emerald-600 dark:text-emerald-400">
-                            • Committed ({critique.committedSha.slice(0, 7)})
-                          </span>
-                        )}
-                      </span>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                      <input
+                        ref={repoCommitInputRef}
+                        type="text"
+                        value={commitTitle}
+                        onChange={(e) => setCommitTitle(e.target.value)}
+                        disabled={appliedRepoFilesList.length === 0 || isCommitting}
+                        placeholder={
+                          appliedRepoFilesList.length === 0
+                            ? 'Apply changes to at least one flagged file to enter a commit message...'
+                            : `Enter commit message for ${appliedRepoFilesList.length} applied file(s)...`
+                        }
+                        className="flex-1 px-3.5 py-2 rounded-lg bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
 
                       <button
                         type="button"
-                        disabled={!critique.hasChanges || isCommitting}
-                        onClick={() => setCommitPopoverOpen((prev) => !prev)}
-                        className="px-4 py-2 rounded-lg bg-[#238636] hover:bg-[#2ea043] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-xs self-start sm:self-auto"
+                        onClick={handleCommitRepoChanges}
+                        disabled={appliedRepoFilesList.length === 0 || isCommitting}
+                        className="px-4 py-2 rounded-lg bg-[#238636] hover:bg-[#2ea043] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-xs shrink-0"
                       >
-                        <GitCommitHorizontal className="w-3.5 h-3.5" />
-                        <span>Commit Changes</span>
+                        {isCommitting ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            <span>Committing...</span>
+                          </>
+                        ) : (
+                          <>
+                            <GitCommitHorizontal className="w-3.5 h-3.5" />
+                            <span>Commit changes</span>
+                          </>
+                        )}
                       </button>
                     </div>
-
-                    {commitPopoverOpen && (
-                      <div className="mt-2 p-4 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] shadow-md space-y-3 animate-fadeIn">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-[#24292f] dark:text-white font-sans">
-                            Commit changes to {report.branch}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setCommitPopoverOpen(false)}
-                            className="text-[#57606a] dark:text-[#8b949e] hover:text-[#24292f] dark:hover:text-white"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-
-                        <input
-                          type="text"
-                          value={commitTitle}
-                          onChange={(e) => setCommitTitle(e.target.value)}
-                          placeholder="Commit message"
-                          className="w-full px-3 py-2 rounded-lg bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500"
-                        />
-
-                        <textarea
-                          rows={2}
-                          value={commitDescription}
-                          onChange={(e) => setCommitDescription(e.target.value)}
-                          placeholder="Add an optional extended description..."
-                          className="w-full px-3 py-2 rounded-lg bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] focus:outline-none focus:border-blue-500 resize-none"
-                        />
-
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setCommitPopoverOpen(false)}
-                            className="px-3 py-1.5 rounded-lg border border-[#d0d7de] dark:border-[#30363d] text-xs font-mono text-[#57606a] dark:text-[#c9d1d9] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128]"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleCommitRepoChanges}
-                            disabled={isCommitting}
-                            className="px-4 py-1.5 rounded-lg bg-[#238636] hover:bg-[#2ea043] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                          >
-                            {isCommitting ? (
-                              <>
-                                <RefreshCw className="w-3 h-3 animate-spin" />
-                                <span>Applying commit...</span>
-                              </>
-                            ) : (
-                              <span>Commit changes</span>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  </section>
                 )}
-              />
+              </div>
             )}
           </div>
         )}
@@ -1594,7 +1848,337 @@ export default function RefactorPilot({ repo, userKey = 'default', onBack }) {
 
         {/* ==================== TAB 3: SUMMARY ==================== */}
         {activeTab === 'summary' && (
-          <div id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" />
+          <div id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" className="space-y-6">
+            {/* Switch Selector (Generate Summary for a Branch vs Generate Summary for a Pull Request) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label
+                onClick={() => setSummaryMode('branch')}
+                className={`p-4 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
+                  summaryMode === 'branch'
+                    ? 'bg-blue-50 dark:bg-blue-600/10 border-blue-400 dark:border-violet-500/50 shadow-sm ring-1 ring-blue-400/30 dark:ring-violet-500/30'
+                    : 'bg-[#f6f8fa] dark:bg-[#161b22]/60 border-[#d0d7de] dark:border-[#30363d] hover:border-slate-400 dark:hover:border-slate-700'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="summaryMode"
+                  checked={summaryMode === 'branch'}
+                  onChange={() => setSummaryMode('branch')}
+                  className="mt-1 text-violet-600 focus:ring-violet-500"
+                />
+                <div>
+                  <div className="text-xs sm:text-sm font-semibold text-[#24292f] dark:text-white font-sans flex items-center gap-2">
+                    <GitBranch className="w-3.5 h-3.5 text-blue-600 dark:text-[#58a6ff]" />
+                    <span>Generate Summary for a Branch</span>
+                  </div>
+                  <p className="text-[11px] text-[#57606a] dark:text-[#8b949e] font-sans mt-1 leading-relaxed">
+                    Evaluate Code Duplication Rate, Maintainability, Security, and Oversized files from the latest branch review.
+                  </p>
+                </div>
+              </label>
+
+              <label
+                onClick={() => setSummaryMode('pr')}
+                className={`p-4 rounded-xl border cursor-pointer transition-all flex items-start gap-3 ${
+                  summaryMode === 'pr'
+                    ? 'bg-blue-50 dark:bg-blue-600/10 border-blue-400 dark:border-violet-500/50 shadow-sm ring-1 ring-blue-400/30 dark:ring-violet-500/30'
+                    : 'bg-[#f6f8fa] dark:bg-[#161b22]/60 border-[#d0d7de] dark:border-[#30363d] hover:border-slate-400 dark:hover:border-slate-700'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="summaryMode"
+                  checked={summaryMode === 'pr'}
+                  onChange={() => setSummaryMode('pr')}
+                  className="mt-1 text-violet-600 focus:ring-violet-500"
+                />
+                <div>
+                  <div className="text-xs sm:text-sm font-semibold text-[#24292f] dark:text-white font-sans flex items-center gap-2">
+                    <GitPullRequest className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                    <span>Generate Summary for a Pull Request</span>
+                  </div>
+                  <p className="text-[11px] text-[#57606a] dark:text-[#8b949e] font-sans mt-1 leading-relaxed">
+                    Inspect codebase health KPIs derived from the most recent technical debt review of each Pull Request.
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            {summaryError && (
+              <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-xs font-mono text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{summaryError}</span>
+              </div>
+            )}
+
+            {/* Split Screen Health Index Container */}
+            <div className="rounded-2xl bg-[#f6f8fa] dark:bg-[#161b22] border border-[#d0d7de] dark:border-[#30363d] overflow-hidden shadow-sm">
+              {/* Top Health Header Bar */}
+              <div className="px-5 py-4 border-b border-[#d0d7de] dark:border-[#30363d] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white/70 dark:bg-[#0d1117]/60">
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
+                    <Activity className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-[#24292f] dark:text-white font-sans">
+                      Repository Health Index • {repoTitle}
+                    </h2>
+                    <p className="text-[11px] text-[#57606a] dark:text-[#8b949e] font-sans">
+                      Select a {summaryMode === 'branch' ? 'branch' : 'pull request'} on the left and click any KPI parameter below for live metrics
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={loadSummaryMetrics}
+                  disabled={isLoadingSummary}
+                  className="px-3.5 py-2 rounded-lg border border-[#d0d7de] dark:border-[#30363d] bg-white dark:bg-[#161b22] hover:bg-[#eaeef2] dark:hover:bg-[#1c2128] text-xs font-mono text-[#24292f] dark:text-[#c9d1d9] inline-flex items-center gap-2 transition-colors self-start sm:self-auto"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSummary ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingSummary ? 'Refreshing...' : 'Refresh Live Metrics'}</span>
+                </button>
+              </div>
+
+              {/* 2-Column Split Layout */}
+              <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* LEFT COLUMN: All Branches or All Pull Requests */}
+                <div className="lg:col-span-5 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] p-4 flex flex-col">
+                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-[#57606a] dark:text-[#8b949e] pb-3 mb-3 border-b border-[#d0d7de] dark:border-[#30363d]">
+                    <span>
+                      {summaryMode === 'branch'
+                        ? `Branches (${summaryItemsList.length})`
+                        : `Pull Requests (${summaryItemsList.length})`}
+                    </span>
+                    <span>Click to inspect</span>
+                  </div>
+
+                  {isLoadingSummary && summaryItemsList.length === 0 ? (
+                    <div className="py-12 text-center text-xs font-mono text-[#57606a] dark:text-[#8b949e] flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-blue-600 dark:text-[#58a6ff]" />
+                      <span>Loading {summaryMode === 'branch' ? 'branches' : 'pull requests'}...</span>
+                    </div>
+                  ) : summaryItemsList.length === 0 ? (
+                    <div className="py-12 text-center text-xs font-mono text-[#57606a] dark:text-[#8b949e]">
+                      {summaryMode === 'branch'
+                        ? 'No branches found for this repository.'
+                        : 'No pull requests found in this repository.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 max-h-[28rem] overflow-y-auto pr-1">
+                      {summaryItemsList.map((item) => {
+                        const isSelected = activeSummaryItem?.id === item.id;
+                        const itemResolved = resolveKpiDisplay(item.metrics, activeKpiMeta.field);
+                        const itemMetricVal = itemResolved?.improvedPct;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() =>
+                              summaryMode === 'branch'
+                                ? setSelectedSummaryBranchId(item.id)
+                                : setSelectedSummaryPrId(item.id)
+                            }
+                            className={`w-full text-left p-3.5 rounded-xl border transition-all flex items-center justify-between gap-3 ${
+                              isSelected
+                                ? 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-500/70 shadow-xs'
+                                : 'bg-[#f6f8fa] dark:bg-[#161b22]/70 border-[#d0d7de] dark:border-[#30363d] hover:border-slate-400 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            <div className="min-w-0 space-y-1.5">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    item.reviewed ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'
+                                  }`}
+                                />
+                                <span
+                                  className={`text-xs sm:text-sm font-bold truncate font-sans ${
+                                    isSelected ? 'text-amber-700 dark:text-amber-300' : 'text-[#24292f] dark:text-white'
+                                  }`}
+                                >
+                                  {summaryMode === 'branch' ? item.name : `#${item.number} · ${item.title}`}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                                <span
+                                  className={`px-2 py-0.5 rounded border uppercase ${
+                                    item.reviewed
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                      : 'bg-slate-500/10 text-[#57606a] dark:text-slate-400 border-[#d0d7de] dark:border-slate-700'
+                                  }`}
+                                >
+                                  {item.reviewed ? 'Reviewed' : 'Not Reviewed'}
+                                </span>
+                                {summaryMode === 'pr' && item.headBranch && (
+                                  <span className="text-[#57606a] dark:text-[#8b949e] truncate">
+                                    {item.headBranch} → {item.baseBranch}
+                                  </span>
+                                )}
+                                {summaryMode === 'branch' && item.isDefault && (
+                                  <span className="text-blue-600 dark:text-[#58a6ff]">default</span>
+                                )}
+                                {typeof item.totalIssues === 'number' && (
+                                  <span className="text-[#57606a] dark:text-[#8b949e]">
+                                    {item.totalIssues} finding{item.totalIssues === 1 ? '' : 's'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="text-right shrink-0">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${
+                                  isSelected
+                                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                                    : 'bg-white dark:bg-[#0d1117] text-[#24292f] dark:text-[#c9d1d9] border-[#d0d7de] dark:border-[#30363d]'
+                                }`}
+                              >
+                                {typeof itemMetricVal === 'number' ? `${itemMetricVal}%` : '--'}
+                              </span>
+                              <div className="text-[10px] font-mono text-[#57606a] dark:text-[#8b949e] mt-1">
+                                {activeKpi === 'duplication' ? 'dup' : activeKpi === 'oversized' ? '≤700L' : 'score'}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* RIGHT COLUMN: Dynamic Round Progress Gauge + KPI Parameter Buttons */}
+                <div className="lg:col-span-7 rounded-xl bg-white dark:bg-[#0d1117] border border-[#d0d7de] dark:border-[#30363d] p-5 flex flex-col justify-between space-y-6">
+                  {/* Gauge Header */}
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-mono uppercase tracking-wider text-[#57606a] dark:text-[#8b949e]">
+                        Active {summaryMode === 'branch' ? 'Branch' : 'Pull Request'} Health Gauge
+                      </div>
+                      <h3 className="text-base sm:text-lg font-extrabold text-[#24292f] dark:text-white font-sans mt-0.5 truncate">
+                        {activeSummaryItem
+                          ? summaryMode === 'branch'
+                            ? activeSummaryItem.name
+                            : `#${activeSummaryItem.number} — ${activeSummaryItem.title}`
+                          : 'No item selected'}
+                      </h3>
+                    </div>
+
+                    <span className="px-3 py-1 rounded-full text-[11px] font-mono bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-700/40 shrink-0 self-start">
+                      {activeKpiMeta.benchmarkText}
+                    </span>
+                  </div>
+
+                  {/* Animated Circular Progress Bar */}
+                  <div className="flex flex-col items-center justify-center py-2 space-y-4">
+                    <div className="relative w-48 h-48 flex items-center justify-center">
+                      <svg className="w-full h-full -rotate-90" viewBox="0 0 180 180">
+                        <circle
+                          cx="90"
+                          cy="90"
+                          r="74"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="14"
+                          className="text-slate-200 dark:text-[#1f2937]"
+                        />
+                        <circle
+                          cx="90"
+                          cy="90"
+                          r="74"
+                          fill="none"
+                          stroke={gaugeStats.hasMetrics ? activeKpiMeta.strokeHex : '#64748b'}
+                          strokeWidth="14"
+                          strokeLinecap="round"
+                          strokeDasharray={2 * Math.PI * 74}
+                          strokeDashoffset={
+                            2 * Math.PI * 74 * (1 - (gaugeStats.hasMetrics ? gaugeStats.improvedPct : 0) / 100)
+                          }
+                          style={{ transition: 'stroke-dashoffset 700ms cubic-bezier(0.22, 1, 0.36, 1), stroke 300ms ease' }}
+                        />
+                      </svg>
+
+                      <div className="absolute inset-6 rounded-full bg-[#f6f8fa] dark:bg-[#21262d] border border-[#d0d7de] dark:border-[#30363d] shadow-inner flex flex-col items-center justify-center text-center px-3">
+                        <span className="text-3xl sm:text-4xl font-extrabold text-[#24292f] dark:text-white font-sans tracking-tight">
+                          {gaugeStats.hasMetrics ? `${gaugeStats.improvedPct}%` : '--'}
+                        </span>
+                        <span className="text-[11px] font-mono text-[#57606a] dark:text-[#8b949e] mt-1">
+                          {activeKpiMeta.label}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Reduced From Older % -> Newer/Current % Line + Breakdown Detail */}
+                    <div className="text-center space-y-1.5 max-w-md">
+                      <p className="text-xs sm:text-sm font-mono font-semibold text-[#24292f] dark:text-slate-200">
+                        {gaugeStats.deltaText}
+                      </p>
+                      <p className="text-xs font-sans text-[#57606a] dark:text-[#8b949e]">
+                        {gaugeStats.detailText}
+                      </p>
+
+                      {activeSummaryItem && !gaugeStats.hasMetrics && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (summaryMode === 'branch') {
+                              setSelectedBranch(activeSummaryItem.name);
+                              setActiveTab('repo-debt-review');
+                            } else {
+                              setPrBranch(activeSummaryItem.baseBranch || prBranch);
+                              setActiveTab('pr-debt-review');
+                            }
+                          }}
+                          className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
+                        >
+                          <Play className="w-3 h-3 fill-white" />
+                          <span>
+                            Review in {summaryMode === 'branch' ? 'Repository Debt Review' : 'Pull Request Debt Review'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 4 KPI Parameter Buttons Below the Round Progress Bar */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
+                    {KPI_CONFIG.map((kpi) => {
+                      const KpiIcon = kpi.icon;
+                      const isActiveKpi = activeKpi === kpi.id;
+                      const kpiResolved = resolveKpiDisplay(activeSummaryItem?.metrics, kpi.field);
+                      const val = kpiResolved?.improvedPct;
+                      const oversizedCount = kpiResolved?.displayMetrics?.oversizedCount;
+                      return (
+                        <button
+                          key={kpi.id}
+                          type="button"
+                          onClick={() => setActiveKpi(kpi.id)}
+                          className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-1 ${
+                            isActiveKpi
+                              ? 'bg-blue-50 dark:bg-blue-950/30 border-blue-500 ring-1 ring-blue-500/30 shadow-xs'
+                              : 'bg-[#f6f8fa] dark:bg-[#161b22] border-[#d0d7de] dark:border-[#30363d] hover:border-slate-400 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#24292f] dark:text-white font-sans">
+                            <KpiIcon className={`w-3.5 h-3.5 shrink-0 ${kpi.colorClass}`} />
+                            <span className="truncate">{kpi.label}</span>
+                          </div>
+                          <div className={`text-xs font-mono font-bold ${isActiveKpi ? kpi.colorClass : 'text-[#57606a] dark:text-[#8b949e]'}`}>
+                            {typeof val === 'number'
+                              ? kpi.id === 'oversized'
+                                ? `${val}% (${oversizedCount ?? 0} >700L)`
+                                : `${val}%`
+                              : '--'}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         )}
       </div>
     </div>

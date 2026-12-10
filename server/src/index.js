@@ -26,14 +26,24 @@ import {
   saveRepositoryReview,
   getRepositoryReview,
   savePullRequestReview,
-  getPullRequestReview
+  getPullRequestReview,
+  getRepositoryReviewsForRepo,
+  getPullRequestReviewsForRepo,
+  getReviewHistory,
+  savePublicRepository,
+  getPublicRepositoryByKey,
+  updatePublicRepositoryBranches,
+  getArchivedPublicRepositories,
+  deletePublicRepositoryAndReviews
 } from './db.js';
 import * as scanner from './scanner.js';
 import * as agent from './agent.js';
 import {
   fetchRepoSourceFiles,
   fetchRepoBranches,
+  fetchPublicRepoMetadata,
   commitFileToRepo,
+  commitFilesToRepo,
   fetchRepoPullRequests,
   fetchPullRequestDetailsAndFiles,
   createRepoPullRequest
@@ -155,13 +165,15 @@ async function githubApiRequest(endpoint, { method = 'GET', token, body } = {}) 
 
 async function fetchInstallationSnapshot(installationId) {
   const appJwt = createGitHubAppJwt();
-  const installation = await githubApiRequest(`/app/installations/${installationId}`, {
-    token: appJwt
-  });
-  const tokenData = await githubApiRequest(`/app/installations/${installationId}/access_tokens`, {
-    method: 'POST',
-    token: appJwt
-  });
+  const [installation, tokenData] = await Promise.all([
+    githubApiRequest(`/app/installations/${installationId}`, {
+      token: appJwt
+    }),
+    githubApiRequest(`/app/installations/${installationId}/access_tokens`, {
+      method: 'POST',
+      token: appJwt
+    })
+  ]);
 
   const allRepos = [];
   let repositorySelection = installation.repository_selection || 'all';
@@ -1325,7 +1337,12 @@ app.post('/api/providers/:provider/sync', async (req, res) => {
     if (!updated) {
       return res.status(404).json({ error: `${provider} authorization was revoked. Please reconnect.`, disconnected: true });
     }
-    return res.json({ success: true, connection: updated });
+    return res.json({
+      success: true,
+      connection: updated,
+      connections: getAllProviderConnections(userKey),
+      repositories: getProviderRepositories(userKey)
+    });
   } catch (err) {
     console.error('[Provider Sync Error]', err);
     res.status(err.status === 404 ? 404 : 500).json({ error: err.message || 'Failed to sync provider repositories.', disconnected: Boolean(err.disconnected) });
@@ -1976,6 +1993,86 @@ function inferCohort(filePath = '') {
   return 'Core Module';
 }
 
+function computeCodebaseHealthKpis(fileEntries = [], severityCounts = { critical: 0, high: 0, moderate: 0, low: 0 }) {
+  const totalFiles = fileEntries.length;
+  const lineCounts = fileEntries.map((f) => String(f.content || '').split(/\r\n|\r|\n/).length);
+  const filesLe800 = lineCounts.filter((c) => c <= 800).length;
+  const filesLe700 = lineCounts.filter((c) => c <= 700).length;
+  const oversizedCount = lineCounts.filter((c) => c > 700).length;
+
+  // Code Duplication Rate: normalized 5-line block shingles across all files in scope
+  const BLOCK_SIZE = 5;
+  const shingleMap = new Map();
+  const normalizedPerFile = [];
+  let totalNormalizedLines = 0;
+
+  for (let fIdx = 0; fIdx < fileEntries.length; fIdx += 1) {
+    const rawLines = String(fileEntries[fIdx].content || '').split(/\r\n|\r|\n/);
+    const normLines = rawLines
+      .map((l) => l.trim().replace(/\s+/g, ' '))
+      .filter((l) => l && !l.startsWith('//') && !l.startsWith('#') && !l.startsWith('/*') && !l.startsWith('*'));
+    normalizedPerFile.push(normLines);
+    totalNormalizedLines += normLines.length;
+
+    if (normLines.length >= BLOCK_SIZE) {
+      for (let i = 0; i <= normLines.length - BLOCK_SIZE; i += 1) {
+        const key = normLines.slice(i, i + BLOCK_SIZE).join('\n');
+        if (!shingleMap.has(key)) shingleMap.set(key, []);
+        shingleMap.get(key).push({ fIdx, start: i });
+      }
+    }
+  }
+
+  const dupLineSets = normalizedPerFile.map(() => new Set());
+  for (const occurrences of shingleMap.values()) {
+    if (occurrences.length > 1) {
+      for (const occ of occurrences) {
+        for (let k = 0; k < BLOCK_SIZE; k += 1) {
+          dupLineSets[occ.fIdx].add(occ.start + k);
+        }
+      }
+    }
+  }
+  const duplicatedLinesCount = dupLineSets.reduce((sum, s) => sum + s.size, 0);
+  const duplicationPct =
+    totalNormalizedLines > 0
+      ? Number(Math.min(100, Math.max(0, (duplicatedLinesCount / totalNormalizedLines) * 100)).toFixed(1))
+      : 0;
+
+  // Maintainability Formula: Average of (share of files <= 800 lines) and (100 - duplication %)
+  const shareLe800 = totalFiles > 0 ? (filesLe800 / totalFiles) * 100 : 100;
+  const maintainabilityPct = Number(
+    Math.min(100, Math.max(0, (shareLe800 + (100 - duplicationPct)) / 2)).toFixed(1)
+  );
+
+  // Security Formula: 100 - (25*critical + 10*high + 3*moderate + 1*low)
+  const crit = Number(severityCounts.critical || 0);
+  const high = Number(severityCounts.high || 0);
+  const mod = Number(severityCounts.moderate || 0);
+  const low = Number(severityCounts.low || 0);
+  const securityPct = Number(
+    Math.min(100, Math.max(0, 100 - (25 * crit + 10 * high + 3 * mod + 1 * low))).toFixed(1)
+  );
+
+  // Oversized files: Share of files <= 700 lines + count of files > 700 lines
+  const oversizedSharePct =
+    totalFiles > 0 ? Number(((filesLe700 / totalFiles) * 100).toFixed(1)) : 100;
+
+  return {
+    duplicationPct,
+    maintainabilityPct,
+    securityPct,
+    oversizedSharePct,
+    oversizedCount,
+    filesLe700,
+    filesLe800,
+    totalFiles,
+    duplicatedLinesCount,
+    totalNormalizedLines,
+    severityCounts: { critical: crit, high, moderate: mod, low }
+  };
+}
+
 function buildFallbackPrompt(filePath, findings = [], contractCtx = {}) {
   const issuesText = findings
     .slice(0, 6)
@@ -1999,22 +2096,30 @@ function buildReadableSummaryText({ fetched, fileAnalyses, walkthroughRows, crit
     ? `Pull Request #${prMeta.number} ("${prMeta.title}") targeting branch "${fetched.branch}"`
     : `branch "${fetched.branch}" of ${fetched.fullName}`;
 
-  const walkthroughOverview =
-    totalIssues > 0
-      ? `Completed a comprehensive review of ${scopeTitle} across ${fileAnalyses.length} source file(s). Found ${totalIssues} item(s) to tighten (${totalHigh} high-priority security/reliability risks, ${totalMedium} medium maintainability items, and ${totalLow} minor cleanups) concentrated in ${walkthroughRows.length} file(s)—with contract-safe refactoring prepared so caller modules keep working seamlessly.`
-      : `Completed a full scan of ${scopeTitle} across ${fileAnalyses.length} source file(s). Everything looks clean with zero high-risk vulnerabilities or broken caller contracts detected.`;
+  const prTotalChanged = prMeta?.changedFilesTotalCount ?? fileAnalyses.length;
+  const walkthroughOverview = prMeta
+    ? totalIssues > 0
+      ? `Analyzed ${fileAnalyses.length} changed source file(s) (${prTotalChanged} total file(s) modified) specifically within Pull Request #${prMeta.number} ("${prMeta.title}") targeting branch "${fetched.branch}". Detected ${totalIssues} PR-scoped technical debt finding(s) (${totalHigh} high-priority security/reliability risks, ${totalMedium} medium maintainability items, and ${totalLow} minor cleanups) across ${walkthroughRows.length} file(s), while cross-checking sibling repository callers so unrelated modules remain unaffected.`
+      : fileAnalyses.length > 0
+      ? `Analyzed ${fileAnalyses.length} changed source file(s) specifically within Pull Request #${prMeta.number} ("${prMeta.title}") targeting branch "${fetched.branch}". Zero high-risk security issues or breaking caller contract changes were found inside this PR's diff.`
+      : `Pull Request #${prMeta.number} ("${prMeta.title}") modified ${prTotalChanged} non-source/asset file(s) targeting branch "${fetched.branch}". No supported application source code (.py, .js, .jsx, .ts, .tsx) was altered by this PR, leaving branch source files untouched.`
+    : totalIssues > 0
+    ? `Completed a comprehensive review of ${scopeTitle} across ${fileAnalyses.length} source file(s). Found ${totalIssues} item(s) to tighten (${totalHigh} high-priority security/reliability risks, ${totalMedium} medium maintainability items, and ${totalLow} minor cleanups) concentrated in ${walkthroughRows.length} file(s)—with contract-safe refactoring prepared so caller modules keep working seamlessly.`
+    : `Completed a full scan of ${scopeTitle} across ${fileAnalyses.length} source file(s). Everything looks clean with zero high-risk vulnerabilities or broken caller contracts detected.`;
 
   let reviewSummary = '';
   if (laymanPoints.length > 0) {
     reviewSummary =
       `${laymanPoints.slice(0, 3).join(' ')} ` +
-      `In plain language: these improvements resolve risky patterns and clean up cluttered logic inside only the flagged files, so other parts of the project continue working smoothly without breaking existing behavior.`;
+      `In plain language: these improvements resolve risky patterns and clean up cluttered logic inside only the flagged ${prMeta ? 'PR-modified files' : 'files'}, so other parts of the project continue working smoothly without breaking existing behavior.`;
   } else if (totalIssues > 0) {
     const topFileNames = critiques.slice(0, 3).map((c) => c.filePath).join(', ');
     reviewSummary =
-      `This review scanned ${fileAnalyses.length} file(s) and spotted ${totalIssues} improvement opportunities mainly in ${topFileNames || 'the flagged modules'}. Fixing them hardens security, trims repetitive code, and keeps every connected module working untouched.`;
+      `This ${prMeta ? `PR #${prMeta.number}` : 'branch'} review inspected ${fileAnalyses.length} ${prMeta ? 'PR-changed ' : ''}file(s) and spotted ${totalIssues} improvement opportunities mainly in ${topFileNames || 'the flagged modules'}. Fixing them hardens security, trims repetitive code, and keeps every connected module working untouched.`;
+  } else if (prMeta) {
+    reviewSummary = `Pull Request #${prMeta.number} ("${prMeta.title}") looks clean! Only the files touched in this PR were evaluated (using repository caller mapping purely to verify compatibility), with zero technical debt or contract regressions introduced.`;
   } else {
-    reviewSummary = `This ${prMeta ? 'pull request' : 'branch'} is in great shape! The reviewed files show clean structure, manageable complexity, and no high-risk vulnerabilities or leaked secrets.`;
+    reviewSummary = `This branch is in great shape! The reviewed files show clean structure, manageable complexity, and no high-risk vulnerabilities or leaked secrets.`;
   }
 
   return { walkthroughOverview, reviewSummary };
@@ -2035,10 +2140,18 @@ async function executeFourStageDebtReview({
     'Stage 4: Verifying interface compatibility & building review reports...'
   ];
 
-  // Stage 1: Repo-wide local scan + redaction + complexity + dependency index
+  const isPrScope = Boolean(prMeta);
+  const contextInputFiles =
+    isPrScope && Array.isArray(fetched.contextFiles) && fetched.contextFiles.length > 0
+      ? fetched.contextFiles
+      : fetched.files || [];
+
+  // Stage 1: Local scan + redaction + complexity + full repo cross-module dependency index
+  // Sibling repo files are included in Stage 1 strictly to build contractIndex so PR refactors
+  // preserve callers; PR reporting itself stays 100% isolated to PR-changed files.
   updateJob({ activeStage: 1, stageLabel: stageLabels[1] });
   const changedSet = new Set(changedFilePaths);
-  const fileAnalyses = fetched.files.map((file) => {
+  const contextAnalyses = contextInputFiles.map((file) => {
     const staticFindings = scanner.runAll(file.content, file.path);
     const safeCode = scanner.redact(file.content);
     const complexity = estimateCyclomaticComplexity(file.content);
@@ -2057,29 +2170,41 @@ async function executeFourStageDebtReview({
     };
   });
 
-  const contractIndex = buildContractIndex(fileAnalyses);
+  const contractIndex = buildContractIndex(contextAnalyses);
+  const reportAnalyses = isPrScope
+    ? contextAnalyses.filter((f) => f.isPrChanged)
+    : contextAnalyses;
 
-  // Stage 2: Rank debt/PR-changed files & select Stage 3 AI targets (up to 3 <= 22 KB)
+  // Stage 2: Rank scoped files & select Stage 3 AI targets (up to 3 <= 22 KB) strictly within scope
   updateJob({ activeStage: 2, stageLabel: stageLabels[2] });
-  const sortedFiles = [...fileAnalyses].sort((a, b) => {
-    if (b.isPrChanged !== a.isPrChanged) return b.isPrChanged ? 1 : -1;
+  const sortedFiles = [...reportAnalyses].sort((a, b) => {
     if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
     return b.complexity - a.complexity || b.size - a.size;
   });
 
-  const flaggedFiles = sortedFiles.filter((f) => f.isPrChanged || f.staticFindings.length > 0 || f.complexity >= 6);
+  const flaggedFiles = isPrScope
+    ? sortedFiles
+    : sortedFiles.filter((f) => f.staticFindings.length > 0 || f.complexity >= 6);
   const aiEligible = (flaggedFiles.length ? flaggedFiles : sortedFiles).filter((f) => f.size <= 22000);
   const aiTargets = (aiEligible.length ? aiEligible : sortedFiles.filter((f) => f.size <= 22000)).slice(0, 3);
 
-  // Stage 3: Contract-preserving AI review on top targets in parallel
+  // Stage 3: Contract-preserving AI review on top scoped targets in parallel
   updateJob({ activeStage: 3, stageLabel: stageLabels[3] });
   const aiByPath = new Map();
   if (process.env.GEMINI_API_KEY && aiTargets.length > 0) {
+    const prCommitContext =
+      prMeta && Array.isArray(prMeta.commitMessages) && prMeta.commitMessages.length > 0
+        ? `\n\nCommits in this PR:\n${prMeta.commitMessages.map((m) => `- ${m}`).join('\n')}`
+        : '';
     await Promise.allSettled(
       aiTargets.map(async (target) => {
         const contractCtx = contractIndex.get(target.path) || {};
         const filePrCtx = prMeta
-          ? { ...prMeta, patch: patchByPath.get(target.path) || '' }
+          ? {
+              ...prMeta,
+              fullDescription: `${prMeta.fullDescription || 'No PR description provided.'}${prCommitContext}`,
+              patch: patchByPath.get(target.path) || ''
+            }
           : null;
         try {
           const aiData = await agent.analyzeWithContractContext(
@@ -2100,10 +2225,14 @@ async function executeFourStageDebtReview({
   // Stage 4: Compatibility verification, unified diffs & readable report synthesis
   const walkthroughRows = [];
   const critiques = [];
-  let totalHigh = 0;
+  let totalCritical = 0;
+  let totalHighOnly = 0;
   let totalMedium = 0;
   let totalLow = 0;
   const laymanPoints = [];
+
+  const postRefactorFileEntries = [];
+  const postSevCounts = { critical: 0, high: 0, moderate: 0, low: 0 };
 
   for (const file of sortedFiles) {
     const ai = aiByPath.get(file.path) || null;
@@ -2116,12 +2245,25 @@ async function executeFourStageDebtReview({
 
     for (const f of mergedFindings) {
       const sev = String(f?.severity || 'low').toLowerCase();
-      if (sev === 'critical' || sev === 'high') totalHigh += 1;
-      else if (sev === 'medium') totalMedium += 1;
+      if (sev === 'critical') totalCritical += 1;
+      else if (sev === 'high') totalHighOnly += 1;
+      else if (sev === 'medium' || sev === 'moderate') totalMedium += 1;
       else totalLow += 1;
     }
 
     const cleanedCode = ai?.cleaned_code && ai.cleaned_code.trim() ? ai.cleaned_code : file.safeCode;
+    const hasAiFix = Boolean(ai?.cleaned_code && ai.cleaned_code.trim() && ai.cleaned_code.trim() !== file.safeCode.trim());
+    postRefactorFileEntries.push({ path: file.path, content: cleanedCode });
+
+    if (!hasAiFix) {
+      for (const f of mergedFindings) {
+        const sev = String(f?.severity || 'low').toLowerCase();
+        if (sev === 'critical') postSevCounts.critical += 1;
+        else if (sev === 'high') postSevCounts.high += 1;
+        else if (sev === 'medium' || sev === 'moderate') postSevCounts.moderate += 1;
+        else postSevCounts.low += 1;
+      }
+    }
     const diffResult = computeUnifiedDiffLines(file.safeCode, cleanedCode, 3);
     const compatCheck = verifyExportCompatibility(
       file.safeCode,
@@ -2192,11 +2334,31 @@ async function executeFourStageDebtReview({
 
   critiques.sort((a, b) => (b.hasChanges ? 1 : 0) - (a.hasChanges ? 1 : 0));
 
+  // If a PR only modified non-source/asset or deleted files, surface those PR files in Walkthrough
+  if (isPrScope && walkthroughRows.length === 0 && Array.isArray(prMeta?.allChangedRawPaths)) {
+    for (const entry of prMeta.allChangedRawPaths.slice(0, 15)) {
+      walkthroughRows.push({
+        cohort: inferCohort(entry.path),
+        filePath: entry.path,
+        isPrChanged: true,
+        severity: 'low',
+        issueCount: 0,
+        summary: `Changed in Pull Request #${prMeta.number} (${entry.status}). Non-source or removed file—no AST/security technical debt detected.`,
+        keyChanges: 'No refactoring required for this non-source file change.',
+        compatibilityStatus: 'preserved'
+      });
+    }
+  }
+
+  const totalHigh = totalCritical + totalHighOnly;
   const totalIssues = totalHigh + totalMedium + totalLow;
-  const avgComplexity = fileAnalyses.length
-    ? Number((fileAnalyses.reduce((s, f) => s + f.complexity, 0) / fileAnalyses.length).toFixed(1))
+  const avgComplexity = reportAnalyses.length
+    ? Number((reportAnalyses.reduce((s, f) => s + f.complexity, 0) / reportAnalyses.length).toFixed(1))
     : 1;
-  const estimatedMinutes = Math.max(5, Math.round(totalHigh * 12 + totalMedium * 6 + totalLow * 2 + critiques.length * 4));
+  const estimatedMinutes =
+    reportAnalyses.length === 0
+      ? 5
+      : Math.max(5, Math.round(totalHigh * 12 + totalMedium * 6 + totalLow * 2 + critiques.length * 4));
   const complexityLevel =
     totalHigh >= 3 || avgComplexity >= 12
       ? 'High'
@@ -2208,9 +2370,15 @@ async function executeFourStageDebtReview({
     ? Math.round(critiques.reduce((s, c) => s + c.qualityScore, 0) / critiques.length)
     : 92;
 
+  const currentKpis = computeCodebaseHealthKpis(
+    sortedFiles.map((f) => ({ path: f.path, content: f.content })),
+    { critical: totalCritical, high: totalHighOnly, moderate: totalMedium, low: totalLow }
+  );
+  const postRefactorKpis = computeCodebaseHealthKpis(postRefactorFileEntries, postSevCounts);
+
   const { walkthroughOverview, reviewSummary } = buildReadableSummaryText({
     fetched,
-    fileAnalyses,
+    fileAnalyses: reportAnalyses,
     walkthroughRows,
     critiques,
     laymanPoints,
@@ -2225,6 +2393,7 @@ async function executeFourStageDebtReview({
     repoFullName: fetched.fullName,
     provider,
     branch: fetched.branch,
+    reviewScope: isPrScope ? 'pull_request' : 'branch',
     ...(prMeta
       ? {
           pr: {
@@ -2234,11 +2403,25 @@ async function executeFourStageDebtReview({
             baseBranch: prMeta.baseBranch,
             author: prMeta.author,
             htmlUrl: prMeta.htmlUrl,
-            fullDescription: prMeta.fullDescription
+            fullDescription: prMeta.fullDescription,
+            changedFilesTotalCount: prMeta.changedFilesTotalCount ?? reportAnalyses.length
           }
         }
       : {}),
     generatedAt: new Date().toISOString(),
+    summaryMetrics: {
+      current: currentKpis,
+      previous: postRefactorKpis,
+      postRefactor: postRefactorKpis,
+      hasHistoricalRun: false
+    },
+    scannedFilesStats: sortedFiles.map((f) => ({
+      path: f.path,
+      lineCount: String(f.content || '').split(/\r\n|\r|\n/).length,
+      complexity: f.complexity,
+      issueCount: f.staticFindings.length,
+      isPrChanged: Boolean(f.isPrChanged)
+    })),
     walkthrough: {
       overview: walkthroughOverview,
       rows: walkthroughRows.slice(0, 15)
@@ -2246,15 +2429,17 @@ async function executeFourStageDebtReview({
     effortEstimate: {
       complexityLevel,
       estimatedMinutes,
-      filesScanned: fileAnalyses.length,
+      filesScanned: reportAnalyses.length,
       filesWithDebt: critiques.length,
       totalIssues,
+      criticalIssues: totalCritical,
       highIssues: totalHigh,
+      highOnlyIssues: totalHighOnly,
       mediumIssues: totalMedium,
       lowIssues: totalLow,
       qualityScore: avgQualityScore,
       avgComplexity,
-      rationale: `Estimated from ${fileAnalyses.length} reviewed files (average complexity ${avgComplexity}) and ${totalIssues} findings (${totalHigh} critical/high, ${totalMedium} medium).`,
+      rationale: `Estimated from ${reportAnalyses.length} reviewed files (average complexity ${avgComplexity}) and ${totalIssues} findings (${totalHigh} critical/high, ${totalMedium} medium).`,
       reviewSummary
     },
     critiques
@@ -2324,8 +2509,8 @@ async function runPullRequestReviewPipeline(reviewId, { userKey, provider, repoI
       rootDir: rootDir || '/'
     });
 
-    if (!fetched.files || fetched.files.length === 0) {
-      throw new Error(`No supported source files were found for Pull Request #${prNumber}.`);
+    if ((!fetched.files || fetched.files.length === 0) && (!pr?.allChangedRawPaths || pr.allChangedRawPaths.length === 0)) {
+      throw new Error(`No changed files were found for Pull Request #${prNumber}.`);
     }
 
     const report = await executeFourStageDebtReview({
@@ -2364,6 +2549,55 @@ async function runPullRequestReviewPipeline(reviewId, { userKey, provider, repoI
   }
 }
 
+// ==========================================
+// External Public Repository Connect & Archives Routes
+// ==========================================
+
+app.get('/api/public-repositories', (req, res) => {
+  try {
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const repositories = getArchivedPublicRepositories(userKey);
+    res.json({ repositories });
+  } catch (err) {
+    console.error('[Public Repositories List Error]', err);
+    res.status(500).json({ error: 'Failed to load public repository archives.' });
+  }
+});
+
+app.post('/api/public-repositories/connect', async (req, res) => {
+  try {
+    const userKey = (req.body?.userKey || 'default').toString().trim() || 'default';
+    const rawUrl = (req.body?.repoUrl || '').toString().trim();
+
+    if (!rawUrl) {
+      return res.status(400).json({ error: 'Please enter a valid public GitHub, GitLab, or Bitbucket repository URL.' });
+    }
+
+    const meta = await fetchPublicRepoMetadata({ repoUrl: rawUrl, userKey });
+    const savedRepo = savePublicRepository({ userKey, ...meta });
+
+    res.json({ success: true, repository: savedRepo });
+  } catch (err) {
+    console.error('[Public Repository Connect Error]', err);
+    res.status(400).json({ error: err.message || 'Could not connect to the public repository URL.' });
+  }
+});
+
+app.delete('/api/public-repositories/:repoId', (req, res) => {
+  try {
+    const userKey = (req.query.userKey || req.body?.userKey || 'default').toString().trim() || 'default';
+    const repoId = String(req.params.repoId || '').trim();
+    if (!repoId) {
+      return res.status(400).json({ error: 'Repository ID is required.' });
+    }
+    deletePublicRepositoryAndReviews({ userKey, repoId });
+    res.json({ success: true, repositories: getArchivedPublicRepositories(userKey) });
+  } catch (err) {
+    console.error('[Public Repository Delete Error]', err);
+    res.status(500).json({ error: 'Failed to remove archived public repository and its reviews.' });
+  }
+});
+
 app.get('/api/repositories/:provider/:repoId/branches', async (req, res) => {
   try {
     const provider = String(req.params.provider || 'github').toLowerCase();
@@ -2373,7 +2607,9 @@ app.get('/api/repositories/:provider/:repoId/branches', async (req, res) => {
     const queryDefaultBranch = (req.query.defaultBranch || 'main').toString().trim() || 'main';
 
     const repos = getProviderRepositories(userKey, provider);
-    const matched = repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl));
+    const matchedConnected = repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl));
+    const matchedPublic = !matchedConnected ? getPublicRepositoryByKey(userKey, repoId) : null;
+    const matched = matchedConnected || matchedPublic;
     const targetUrl = queryRepoUrl || matched?.url;
     const defBranch = matched?.defaultBranch || queryDefaultBranch;
 
@@ -2387,8 +2623,10 @@ app.get('/api/repositories/:provider/:repoId/branches', async (req, res) => {
       defaultBranch: defBranch
     });
 
-    if (matched) {
-      updateRepositoryBranches({ userKey, provider, repoId: matched.id, branches });
+    if (matchedConnected) {
+      updateRepositoryBranches({ userKey, provider, repoId: matchedConnected.id, branches });
+    } else if (matchedPublic) {
+      updatePublicRepositoryBranches({ userKey, provider, repoId: matchedPublic.id, branches });
     }
 
     res.json({
@@ -2478,35 +2716,47 @@ app.post('/api/refactor-pilot/commit', async (req, res) => {
       branch = 'main',
       filePath = '',
       content = '',
+      fileModifications = [],
       commitMessage = ''
     } = req.body || {};
 
-    if (!repoUrl || !filePath || typeof content !== 'string') {
-      return res.status(400).json({ error: 'repoUrl, filePath, and content are required.' });
+    const mods =
+      Array.isArray(fileModifications) && fileModifications.length > 0
+        ? fileModifications
+        : filePath && typeof content === 'string'
+        ? [{ filePath, content }]
+        : [];
+
+    if (!repoUrl || mods.length === 0) {
+      return res.status(400).json({ error: 'repoUrl and at least one applied file modification are required.' });
     }
 
-    const result = await commitFileToRepo({
+    const result = await commitFilesToRepo({
       repoUrl,
       userKey,
       branch,
-      filePath,
-      content,
+      fileModifications: mods,
       commitMessage
     });
 
-    // Update persisted review in SQLite to reflect committed state
+    const committedSet = new Set(
+      (result.committedFiles || mods.map((m) => String(m.filePath || '').replace(/^\/+/, ''))).filter(Boolean)
+    );
+
+    // Update persisted review in SQLite to reflect committed state across all committed files
     const existingReview = getRepositoryReview({ userKey, provider, repoId, repoFullName, branch });
     if (existingReview?.report?.critiques) {
-      const updatedCritiques = existingReview.report.critiques.map((c) =>
-        c.filePath === filePath
+      const updatedCritiques = existingReview.report.critiques.map((c) => {
+        const normPath = String(c.filePath || '').replace(/^\/+/, '');
+        return committedSet.has(c.filePath) || committedSet.has(normPath)
           ? {
               ...c,
               committedSha: result.commitSha,
               committedUrl: result.commitUrl,
               committedAt: new Date().toISOString()
             }
-          : c
-      );
+          : c;
+      });
       saveRepositoryReview({
         userKey,
         provider,
@@ -2514,6 +2764,7 @@ app.post('/api/refactor-pilot/commit', async (req, res) => {
         repoFullName,
         branch,
         status: 'completed',
+        recordHistory: false,
         report: { ...existingReview.report, critiques: updatedCritiques }
       });
     }
@@ -2535,7 +2786,9 @@ app.get('/api/repositories/:provider/:repoId/pull-requests', async (req, res) =>
     const branch = (req.query.branch || '').toString().trim();
 
     const repos = getProviderRepositories(userKey, provider);
-    const matched = repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl));
+    const matched =
+      repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl)) ||
+      getPublicRepositoryByKey(userKey, repoId);
     const targetUrl = queryRepoUrl || matched?.url;
 
     if (!targetUrl) {
@@ -2673,6 +2926,7 @@ app.post('/api/refactor-pilot/pull-request', async (req, res) => {
           prNumber,
           prTitle: existing.prTitle,
           status: 'completed',
+          recordHistory: false,
           report: {
             ...existing.report,
             createdPullRequest: createdPr
@@ -2685,6 +2939,190 @@ app.post('/api/refactor-pilot/pull-request', async (req, res) => {
   } catch (err) {
     console.error('[RefactorPilot Make PR Error]', err);
     return res.status(500).json({ error: err.message || 'Failed to create Pull Request on provider.' });
+  }
+});
+
+function deriveSummaryMetricsFromStoredReport(report) {
+  if (!report) return null;
+  if (report.summaryMetrics?.current) {
+    return report.summaryMetrics;
+  }
+
+  // Fallback calculation for reviews saved prior to summaryMetrics addition
+  const critiques = Array.isArray(report.critiques) ? report.critiques : [];
+  const fileEntries = critiques.map((c) => ({ path: c.filePath, content: c.originalCode || '' }));
+  const refEntries = critiques.map((c) => ({ path: c.filePath, content: c.refactoredCode || c.originalCode || '' }));
+
+  const counts = { critical: 0, high: 0, moderate: 0, low: 0 };
+  for (const c of critiques) {
+    for (const issue of c.issues || []) {
+      const sev = String(issue?.severity || 'low').toLowerCase();
+      if (sev === 'critical') counts.critical += 1;
+      else if (sev === 'high') counts.high += 1;
+      else if (sev === 'medium' || sev === 'moderate') counts.moderate += 1;
+      else counts.low += 1;
+    }
+  }
+
+  const current = computeCodebaseHealthKpis(fileEntries, counts);
+  const scannedTotal = report.effortEstimate?.filesScanned || current.totalFiles;
+  if (scannedTotal > current.totalFiles) {
+    const extraClean = scannedTotal - current.totalFiles;
+    current.totalFiles = scannedTotal;
+    current.filesLe800 += extraClean;
+    current.filesLe700 += extraClean;
+    current.oversizedSharePct = Number(((current.filesLe700 / scannedTotal) * 100).toFixed(1));
+    const shareLe800 = (current.filesLe800 / scannedTotal) * 100;
+    current.maintainabilityPct = Number(((shareLe800 + (100 - current.duplicationPct)) / 2).toFixed(1));
+  }
+
+  const postRefactor = computeCodebaseHealthKpis(refEntries, { critical: 0, high: 0, moderate: 0, low: 0 });
+  if (scannedTotal > postRefactor.totalFiles) {
+    const extraClean = scannedTotal - postRefactor.totalFiles;
+    postRefactor.totalFiles = scannedTotal;
+    postRefactor.filesLe800 += extraClean;
+    postRefactor.filesLe700 += extraClean;
+    postRefactor.oversizedSharePct = Number(((postRefactor.filesLe700 / scannedTotal) * 100).toFixed(1));
+    const shareLe800 = (postRefactor.filesLe800 / scannedTotal) * 100;
+    postRefactor.maintainabilityPct = Number(((shareLe800 + (100 - postRefactor.duplicationPct)) / 2).toFixed(1));
+  }
+
+  return {
+    current,
+    previous: postRefactor,
+    postRefactor,
+    hasHistoricalRun: false
+  };
+}
+
+// Get Branch & Pull Request Health Summary Metrics (backed by SQLite reviews + live branch/PR metadata)
+app.get('/api/refactor-pilot/summary', async (req, res) => {
+  try {
+    const userKey = (req.query.userKey || 'default').toString().trim() || 'default';
+    const provider = (req.query.provider || 'github').toString().trim().toLowerCase();
+    const repoId = (req.query.repoId || '').toString().trim();
+    const repoFullName = (req.query.repoFullName || '').toString().trim();
+    const queryRepoUrl = (req.query.repoUrl || '').toString().trim();
+
+    const repos = getProviderRepositories(userKey, provider);
+    const matched =
+      repos.find((r) => String(r.id) === repoId || (queryRepoUrl && r.url === queryRepoUrl)) ||
+      getPublicRepositoryByKey(userKey, repoId);
+    const targetUrl = queryRepoUrl || matched?.url;
+    const defBranch = matched?.defaultBranch || 'main';
+
+    if (!targetUrl) {
+      return res.status(404).json({ error: 'Repository URL could not be resolved for Summary metrics.' });
+    }
+
+    const [branchesResult, prsResult] = await Promise.allSettled([
+      fetchRepoBranches({ repoUrl: targetUrl, userKey, defaultBranch: defBranch }),
+      fetchRepoPullRequests({ repoUrl: targetUrl, userKey, branch: '' })
+    ]);
+
+    const liveBranches =
+      branchesResult.status === 'fulfilled' && branchesResult.value?.length
+        ? branchesResult.value
+        : matched?.branches?.length
+        ? matched.branches
+        : [defBranch];
+
+    const livePrs = prsResult.status === 'fulfilled' && Array.isArray(prsResult.value) ? prsResult.value : [];
+
+    const savedBranchReviews = getRepositoryReviewsForRepo({
+      userKey,
+      provider,
+      repoId: matched?.id || repoId,
+      repoFullName: repoFullName || matched?.fullName || ''
+    });
+    const branchReviewMap = new Map(savedBranchReviews.map((r) => [r.branch, r]));
+
+    const savedPrReviews = getPullRequestReviewsForRepo({
+      userKey,
+      provider,
+      repoId: matched?.id || repoId,
+      repoFullName: repoFullName || matched?.fullName || ''
+    });
+    const prReviewMap = new Map(savedPrReviews.map((r) => [String(r.prNumber), r]));
+
+    const branchItems = liveBranches.map((br) => {
+      const rev = branchReviewMap.get(br) || null;
+      const metrics = deriveSummaryMetricsFromStoredReport(rev?.report);
+      const history = getReviewHistory({
+        reviewType: 'branch',
+        userKey,
+        provider,
+        repoId: matched?.id || repoId,
+        branch: br
+      });
+      return {
+        id: br,
+        name: br,
+        isDefault: br === defBranch,
+        reviewed: Boolean(metrics),
+        reviewedAt: rev?.updatedAt || null,
+        totalIssues: rev?.report?.effortEstimate?.totalIssues ?? null,
+        historyCount: history.length,
+        metrics
+      };
+    });
+
+    const prItems = livePrs.map((pr) => {
+      const rev = prReviewMap.get(String(pr.number)) || null;
+      const metrics = deriveSummaryMetricsFromStoredReport(rev?.report);
+      const history = getReviewHistory({
+        reviewType: 'pr',
+        userKey,
+        provider,
+        repoId: matched?.id || repoId,
+        branch: pr.baseBranch || defBranch,
+        prNumber: String(pr.number)
+      });
+      return {
+        id: String(pr.number),
+        number: String(pr.number),
+        title: pr.title,
+        state: pr.state,
+        author: pr.author,
+        headBranch: pr.headBranch,
+        baseBranch: pr.baseBranch,
+        htmlUrl: pr.htmlUrl,
+        reviewed: Boolean(metrics),
+        reviewedAt: rev?.updatedAt || null,
+        totalIssues: rev?.report?.effortEstimate?.totalIssues ?? null,
+        historyCount: history.length,
+        metrics
+      };
+    });
+
+    const prIdsSeen = new Set(prItems.map((p) => p.id));
+    for (const rev of savedPrReviews) {
+      if (!prIdsSeen.has(String(rev.prNumber))) {
+        const metrics = deriveSummaryMetricsFromStoredReport(rev.report);
+        prItems.push({
+          id: String(rev.prNumber),
+          number: String(rev.prNumber),
+          title: rev.prTitle || `Pull Request #${rev.prNumber}`,
+          state: 'reviewed',
+          author: rev.report?.pr?.author || 'unknown',
+          headBranch: rev.report?.pr?.headBranch || '',
+          baseBranch: rev.branch,
+          htmlUrl: rev.report?.pr?.htmlUrl || '',
+          reviewed: Boolean(metrics),
+          reviewedAt: rev.updatedAt,
+          totalIssues: rev.report?.effortEstimate?.totalIssues ?? null,
+          metrics
+        });
+      }
+    }
+
+    res.json({
+      branches: branchItems,
+      pullRequests: prItems
+    });
+  } catch (err) {
+    console.error('[RefactorPilot Summary Error]', err);
+    res.status(500).json({ error: err.message || 'Failed to compute codebase summary metrics.' });
   }
 });
 

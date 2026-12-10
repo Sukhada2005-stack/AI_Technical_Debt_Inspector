@@ -238,11 +238,110 @@ async function fetchInBatches(items, worker) {
   return results;
 }
 
+function getGitHubPublicToken() {
+  const token = (process.env.GITHUB_PUBLIC_TOKEN || process.env.GITHUB_TOKEN || '').trim();
+  if (!token || token.includes('your-') || token.includes('<your')) return '';
+  return token;
+}
+
+function buildGitHubHeaders({ token = '', accept = 'application/vnd.github+json' } = {}) {
+  return {
+    Accept: accept,
+    'User-Agent': 'AI-Technical-Debt-Inspector',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(token ? { Authorization: `Bearer ${token}` } : {})
+  };
+}
+
+function buildGitHubErrorMessage(res, data = {}, fallback = 'GitHub API request failed.') {
+  const msg = String(data?.message || '');
+  const remaining = res?.headers?.get?.('x-ratelimit-remaining');
+  if (res?.status === 403 && (remaining === '0' || /rate limit exceeded/i.test(msg))) {
+    const resetEpoch = Number(res?.headers?.get?.('x-ratelimit-reset') || 0);
+    const resetTime = resetEpoch ? new Date(resetEpoch * 1000).toLocaleTimeString() : 'shortly';
+    return `GitHub API rate limit reached (resets around ${resetTime}). Add a free read-only GITHUB_PUBLIC_TOKEN in server/.env to raise the limit from 60 to 5,000 requests/hour.`;
+  }
+  return msg || `${fallback} (${res?.status || 'error'}).`;
+}
+
+// Short 45s cache + in-flight deduplication for repo branches & PR lists
+const githubListCache = new Map();
+const GITHUB_LIST_CACHE_TTL_MS = 45 * 1000;
+
+async function withShortCache(key, loader) {
+  const now = Date.now();
+  const cached = githubListCache.get(key);
+  if (cached?.data && cached.expiresAt > now) {
+    return cached.data;
+  }
+  if (cached?.promise) {
+    return cached.promise;
+  }
+  const promise = (async () => {
+    try {
+      const data = await loader();
+      githubListCache.set(key, { data, expiresAt: Date.now() + GITHUB_LIST_CACHE_TTL_MS });
+      return data;
+    } catch (err) {
+      githubListCache.delete(key);
+      throw err;
+    }
+  })();
+  githubListCache.set(key, { promise, expiresAt: now + GITHUB_LIST_CACHE_TTL_MS });
+  return promise;
+}
+
+function invalidateRepoCache(owner, repoName) {
+  const prefix = `${owner}/${repoName}`.toLowerCase();
+  for (const key of githubListCache.keys()) {
+    if (key.toLowerCase().includes(prefix)) {
+      githubListCache.delete(key);
+    }
+  }
+}
+
 function encodeGitPathSegments(filePath) {
-  return filePath
+  return String(filePath || '')
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
+}
+
+/**
+ * Execute a GitHub REST request, automatically falling back to GITHUB_PUBLIC_TOKEN
+ * or unauthenticated public access if an installation token gets 401/403/404 on
+ * an external repository outside the installation's grant scope.
+ * Returns `{ res, usedPublicFallback }`.
+ */
+async function fetchWithPublicFallback(url, headers = {}) {
+  const res = await fetch(url, { headers });
+  if (headers?.Authorization && (res.status === 401 || res.status === 403 || res.status === 404)) {
+    const publicToken = getGitHubPublicToken();
+    const fallbackHeaders = { ...headers };
+    if (publicToken && `Bearer ${publicToken}` !== headers.Authorization) {
+      fallbackHeaders.Authorization = `Bearer ${publicToken}`;
+    } else {
+      delete fallbackHeaders.Authorization;
+    }
+    const pubRes = await fetch(url, { headers: fallbackHeaders });
+    if (pubRes.ok || res.status === 403 || res.status === 404) {
+      return { res: pubRes, usedPublicFallback: true };
+    }
+  }
+  return { res, usedPublicFallback: !headers?.Authorization };
+}
+
+async function fetchGitHubRawFile({ owner, repoName, ref, filePath }) {
+  const encodedBranch = encodeGitPathSegments(ref);
+  const encodedPath = encodeGitPathSegments(filePath);
+  const rawUrl = `https://raw.githubusercontent.com/${owner}/${repoName}/${encodedBranch}/${encodedPath}`;
+  const res = await fetch(rawUrl, {
+    headers: { 'User-Agent': 'AI-Technical-Debt-Inspector' }
+  });
+  if (!res.ok) return null;
+  const content = await res.text();
+  if (!content || content.includes('\u0000')) return null;
+  return { path: filePath, content, size: Buffer.byteLength(content, 'utf8') };
 }
 
 async function fetchFromGitHub({ owner, repoName, branch, userKey, maxFiles, rootDir }) {
@@ -255,33 +354,31 @@ async function fetchFromGitHub({ owner, repoName, branch, userKey, maxFiles, roo
       console.warn('[repoFetcher] GitHub App token unavailable, falling back to public access:', err.message);
     }
   }
+  if (!token) {
+    token = getGitHubPublicToken();
+  }
 
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'AI-Technical-Debt-Inspector',
-    'X-GitHub-Api-Version': '2022-11-28',
-    ...(token ? { Authorization: `Bearer ${token}` } : {})
-  };
+  const headers = buildGitHubHeaders({ token });
 
   let resolvedBranch = branch || 'main';
   let treeUrl = `https://api.github.com/repos/${owner}/${repoName}/git/trees/${encodeURIComponent(resolvedBranch)}?recursive=1`;
-  let treeRes = await fetch(treeUrl, { headers });
+  let { res: treeRes, usedPublicFallback } = await fetchWithPublicFallback(treeUrl, headers);
 
   if (treeRes.status === 404) {
-    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repoName}`, { headers });
+    const { res: repoRes } = await fetchWithPublicFallback(`https://api.github.com/repos/${owner}/${repoName}`, headers);
     if (repoRes.ok) {
       const repoMeta = await repoRes.json();
       if (repoMeta.default_branch && repoMeta.default_branch !== resolvedBranch) {
         resolvedBranch = repoMeta.default_branch;
         treeUrl = `https://api.github.com/repos/${owner}/${repoName}/git/trees/${encodeURIComponent(resolvedBranch)}?recursive=1`;
-        treeRes = await fetch(treeUrl, { headers });
+        ({ res: treeRes, usedPublicFallback } = await fetchWithPublicFallback(treeUrl, headers));
       }
     }
   }
 
   const treeJson = await treeRes.json().catch(() => ({}));
   if (!treeRes.ok) {
-    throw new Error(treeJson.message || `Failed to read GitHub repository tree (${treeRes.status}).`);
+    throw new Error(buildGitHubErrorMessage(treeRes, treeJson, 'Failed to read GitHub repository tree'));
   }
 
   const blobs = (treeJson.tree || [])
@@ -289,16 +386,18 @@ async function fetchFromGitHub({ owner, repoName, branch, userKey, maxFiles, roo
     .map((item) => ({ path: item.path, size: item.size || 0 }));
 
   const targets = selectTargetFiles(blobs, { maxFiles, rootDir });
-
-  const rawHeaders = {
-    ...headers,
-    Accept: 'application/vnd.github.raw+json'
-  };
+  const rawHeaders = buildGitHubHeaders({ token, accept: 'application/vnd.github.raw+json' });
 
   const files = await fetchInBatches(targets, async (item) => {
+    // Public repos read straight from raw.githubusercontent.com (0 api.github.com quota used)
+    if (usedPublicFallback || !conn?.installationId) {
+      const rawFile = await fetchGitHubRawFile({ owner, repoName, ref: resolvedBranch, filePath: item.path });
+      if (rawFile) return rawFile;
+    }
+
     const encoded = encodeGitPathSegments(item.path);
     const url = `https://api.github.com/repos/${owner}/${repoName}/contents/${encoded}?ref=${encodeURIComponent(resolvedBranch)}`;
-    const res = await fetch(url, { headers: rawHeaders });
+    const { res } = await fetchWithPublicFallback(url, rawHeaders);
     if (!res.ok) return null;
     const content = await res.text();
     if (!content || content.includes('\u0000')) return null;
@@ -544,6 +643,143 @@ export async function fetchRepoSourceFiles({
 }
 
 /**
+ * Validate and fetch live metadata + branch list for any external public repository URL
+ * (normal browser URL or .git clone URL) across GitHub, GitLab, or Bitbucket.
+ */
+export async function fetchPublicRepoMetadata({ repoUrl, userKey = 'default' }) {
+  const parsed = parseRepoUrl(repoUrl);
+
+  if (parsed.provider === 'github') {
+    const publicToken = getGitHubPublicToken();
+    const headers = buildGitHubHeaders({ token: publicToken });
+    const metaRes = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}`, { headers });
+    const meta = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok) {
+      if (metaRes.status === 404) {
+        throw new Error(
+          `Repository "${parsed.fullName}" was not found as a public GitHub repository (if it is private, connect it under the Connect Git Provider tab instead).`
+        );
+      }
+      throw new Error(buildGitHubErrorMessage(metaRes, meta, 'Failed to inspect GitHub repository'));
+    }
+    if (meta.private) {
+      throw new Error(`"${parsed.fullName}" is a private repository. Use the Connect Git Provider tab to grant access.`);
+    }
+
+    const defaultBranch = meta.default_branch || 'main';
+    let branches = [defaultBranch];
+    try {
+      branches = await fetchRepoBranches({
+        repoUrl: meta.html_url || repoUrl,
+        userKey,
+        defaultBranch
+      });
+    } catch {
+      branches = [defaultBranch];
+    }
+
+    return {
+      provider: 'github',
+      name: meta.name || parsed.repoName,
+      fullName: meta.full_name || parsed.fullName,
+      owner: meta.owner?.login || parsed.owner,
+      url: meta.html_url || `https://github.com/${parsed.fullName}`,
+      cloneUrl: meta.clone_url || `https://github.com/${parsed.fullName}.git`,
+      description: meta.description || 'Public GitHub repository.',
+      language: meta.language || 'Unknown',
+      defaultBranch,
+      branches
+    };
+  }
+
+  if (parsed.provider === 'gitlab') {
+    const baseUrl = (process.env.GITLAB_BASE_URL || 'https://gitlab.com').replace(/\/+$/, '');
+    const encodedProject = encodeURIComponent(parsed.fullName);
+    const metaRes = await fetch(`${baseUrl}/api/v4/projects/${encodedProject}`);
+    const meta = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok) {
+      if (metaRes.status === 404 || metaRes.status === 403 || metaRes.status === 401) {
+        throw new Error(
+          `Repository "${parsed.fullName}" could not be accessed as a public GitLab project (if private, connect GitLab under Connect Git Provider).`
+        );
+      }
+      throw new Error(meta.message || `Failed to inspect GitLab project (${metaRes.status}).`);
+    }
+    if (meta.visibility && meta.visibility !== 'public') {
+      throw new Error(`"${parsed.fullName}" is not a public GitLab repository.`);
+    }
+
+    const defaultBranch = meta.default_branch || 'main';
+    let branches = [defaultBranch];
+    try {
+      branches = await fetchRepoBranches({
+        repoUrl: meta.web_url || repoUrl,
+        userKey,
+        defaultBranch
+      });
+    } catch {
+      branches = [defaultBranch];
+    }
+
+    return {
+      provider: 'gitlab',
+      name: meta.path || meta.name || parsed.repoName,
+      fullName: meta.path_with_namespace || parsed.fullName,
+      owner: meta.namespace?.full_path || parsed.owner,
+      url: meta.web_url || `${baseUrl}/${parsed.fullName}`,
+      cloneUrl: meta.http_url_to_repo || `${baseUrl}/${parsed.fullName}.git`,
+      description: meta.description || 'Public GitLab repository.',
+      language: 'Unknown',
+      defaultBranch,
+      branches
+    };
+  }
+
+  if (parsed.provider === 'bitbucket') {
+    const metaRes = await fetch(`https://api.bitbucket.org/2.0/repositories/${parsed.owner}/${parsed.repoName}`);
+    const meta = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok) {
+      if (metaRes.status === 404 || metaRes.status === 403 || metaRes.status === 401) {
+        throw new Error(
+          `Repository "${parsed.fullName}" could not be accessed as a public Bitbucket repository (if private, connect Bitbucket under Connect Git Provider).`
+        );
+      }
+      throw new Error(meta.error?.message || `Failed to inspect Bitbucket repository (${metaRes.status}).`);
+    }
+    if (meta.is_private) {
+      throw new Error(`"${parsed.fullName}" is a private Bitbucket repository.`);
+    }
+
+    const defaultBranch = meta.mainbranch?.name || 'main';
+    let branches = [defaultBranch];
+    try {
+      branches = await fetchRepoBranches({
+        repoUrl: meta.links?.html?.href || repoUrl,
+        userKey,
+        defaultBranch
+      });
+    } catch {
+      branches = [defaultBranch];
+    }
+
+    return {
+      provider: 'bitbucket',
+      name: meta.slug || meta.name || parsed.repoName,
+      fullName: meta.full_name || parsed.fullName,
+      owner: meta.workspace?.slug || parsed.owner,
+      url: meta.links?.html?.href || `https://bitbucket.org/${parsed.fullName}`,
+      cloneUrl: `https://bitbucket.org/${parsed.fullName}.git`,
+      description: meta.description || 'Public Bitbucket repository.',
+      language: meta.language || 'Unknown',
+      defaultBranch,
+      branches
+    };
+  }
+
+  throw new Error(`Unsupported Git provider: ${parsed.provider}`);
+}
+
+/**
  * Fetch all branch names for a GitHub, GitLab, or Bitbucket repository.
  */
 export async function fetchRepoBranches({ repoUrl, userKey = 'default', defaultBranch = 'main' }) {
@@ -551,36 +787,45 @@ export async function fetchRepoBranches({ repoUrl, userKey = 'default', defaultB
   const branches = [];
 
   if (parsed.provider === 'github') {
-    const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
-    let token = '';
-    if (conn?.installationId) {
-      try {
-        token = await getGitHubInstallationToken(conn.installationId);
-      } catch (err) {
-        console.warn('[repoFetcher] GitHub App token unavailable for branches:', err.message);
+    return withShortCache(`branches:${userKey}:${parsed.fullName}`, async () => {
+      const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
+      let token = '';
+      if (conn?.installationId) {
+        try {
+          token = await getGitHubInstallationToken(conn.installationId);
+        } catch (err) {
+          console.warn('[repoFetcher] GitHub App token unavailable for branches:', err.message);
+        }
       }
-    }
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'AI-Technical-Debt-Inspector',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
-    };
+      if (!token) {
+        token = getGitHubPublicToken();
+      }
+      const headers = buildGitHubHeaders({ token });
+      const ghBranches = [];
 
-    for (let page = 1; page <= 5; page += 1) {
-      const url = `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/branches?per_page=100&page=${page}`;
-      const res = await fetch(url, { headers });
-      const data = await res.json().catch(() => ([]));
-      if (!res.ok) {
-        if (page === 1) throw new Error(data.message || `Failed to fetch GitHub branches (${res.status}).`);
-        break;
+      for (let page = 1; page <= 5; page += 1) {
+        const url = `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/branches?per_page=100&page=${page}`;
+        const { res } = await fetchWithPublicFallback(url, headers);
+        const data = await res.json().catch(() => ([]));
+        if (!res.ok) {
+          if (page === 1) throw new Error(buildGitHubErrorMessage(res, data, 'Failed to fetch GitHub branches'));
+          break;
+        }
+        if (!Array.isArray(data) || data.length === 0) break;
+        for (const b of data) {
+          if (b?.name) ghBranches.push(b.name);
+        }
+        if (data.length < 100) break;
       }
-      if (!Array.isArray(data) || data.length === 0) break;
-      for (const b of data) {
-        if (b?.name) branches.push(b.name);
+
+      const deduped = Array.from(new Set(ghBranches.filter(Boolean)));
+      if (defaultBranch && !deduped.includes(defaultBranch)) {
+        deduped.unshift(defaultBranch);
+      } else if (defaultBranch && deduped.includes(defaultBranch)) {
+        return [defaultBranch, ...deduped.filter((b) => b !== defaultBranch)];
       }
-      if (data.length < 100) break;
-    }
+      return deduped.length ? deduped : [defaultBranch || 'main'];
+    });
   } else if (parsed.provider === 'gitlab') {
     const baseUrl = (process.env.GITLAB_BASE_URL || 'https://gitlab.com').replace(/\/+$/, '');
     const conn = getProviderConnection(userKey, 'gitlab', { includeSecrets: true });
@@ -648,23 +893,34 @@ export async function fetchRepoBranches({ repoUrl, userKey = 'default', defaultB
 }
 
 /**
- * Commit an optimized/refactored file directly to the connected Git provider repository.
+ * Commit one or more optimized/refactored files atomically in a single commit
+ * directly to the connected Git provider repository.
  */
-export async function commitFileToRepo({
+export async function commitFilesToRepo({
   repoUrl,
   userKey = 'default',
   branch = 'main',
-  filePath,
-  content,
+  fileModifications = [],
   commitMessage
 }) {
-  if (!filePath || typeof content !== 'string') {
-    throw new Error('filePath and content are required to commit changes.');
+  const cleanMods = (Array.isArray(fileModifications) ? fileModifications : [])
+    .filter((m) => m?.filePath && typeof m.content === 'string')
+    .map((m) => ({
+      filePath: String(m.filePath).replace(/^\/+/, ''),
+      content: m.content
+    }));
+
+  if (cleanMods.length === 0) {
+    throw new Error('At least one file with content is required to commit changes.');
   }
 
   const parsed = parseRepoUrl(repoUrl);
-  const cleanPath = String(filePath).replace(/^\/+/, '');
-  const message = (commitMessage || `Refactor ${cleanPath} to resolve technical debt`).trim();
+  const message = (
+    commitMessage ||
+    (cleanMods.length === 1
+      ? `Refactor ${cleanMods[0].filePath} to resolve technical debt`
+      : `Refactor ${cleanMods.length} files to resolve technical debt`)
+  ).trim();
 
   if (parsed.provider === 'github') {
     const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
@@ -672,55 +928,105 @@ export async function commitFileToRepo({
       throw new Error('GitHub App is not connected for this workspace. Connect GitHub in Workspaces before committing.');
     }
     const token = await getGitHubInstallationToken(conn.installationId);
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      'User-Agent': 'AI-Technical-Debt-Inspector',
-      'X-GitHub-Api-Version': '2022-11-28'
-    };
+    const headers = buildGitHubHeaders({ token });
+    headers['Content-Type'] = 'application/json';
 
-    const encodedPath = encodeGitPathSegments(cleanPath);
-    const contentsApiUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/contents/${encodedPath}`;
+    const encodedBranchRef = encodeGitPathSegments(branch);
+    const baseApi = `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}`;
 
-    // Read current file blob SHA on target branch
-    const metaRes = await fetch(`${contentsApiUrl}?ref=${encodeURIComponent(branch)}`, { headers });
-    let existingSha = '';
-    if (metaRes.ok) {
-      const meta = await metaRes.json().catch(() => ({}));
-      existingSha = meta?.sha || '';
+    // 1. Resolve current branch HEAD commit & base tree SHA
+    const refRes = await fetch(`${baseApi}/git/ref/heads/${encodedBranchRef}`, { headers });
+    const refData = await refRes.json().catch(() => ({}));
+    if (!refRes.ok || !refData?.object?.sha) {
+      if (refRes.status === 403) {
+        throw new Error(
+          'GitHub rejected this commit (403): Ensure your GitHub App has Repository permissions -> Contents set to "Read and write", then accept the updated permissions in GitHub App settings.'
+        );
+      }
+      throw new Error(refData.message || `Could not resolve branch "${branch}" on GitHub (${refRes.status}).`);
+    }
+    const parentCommitSha = refData.object.sha;
+
+    const commitMetaRes = await fetch(`${baseApi}/git/commits/${parentCommitSha}`, { headers });
+    const commitMeta = await commitMetaRes.json().catch(() => ({}));
+    if (!commitMetaRes.ok || !commitMeta?.tree?.sha) {
+      throw new Error(commitMeta.message || `Failed to inspect base commit tree (${commitMetaRes.status}).`);
+    }
+    const baseTreeSha = commitMeta.tree.sha;
+
+    // 2. Create Git blobs for each modified file in parallel
+    const treeEntries = await Promise.all(
+      cleanMods.map(async (mod) => {
+        const blobRes = await fetch(`${baseApi}/git/blobs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            content: Buffer.from(mod.content, 'utf8').toString('base64'),
+            encoding: 'base64'
+          })
+        });
+        const blobData = await blobRes.json().catch(() => ({}));
+        if (!blobRes.ok || !blobData?.sha) {
+          if (blobRes.status === 403 || /resource not accessible/i.test(blobData.message || '')) {
+            throw new Error(
+              'GitHub rejected this commit (403): Ensure your GitHub App has Repository permissions -> Contents set to "Read and write", then accept the updated permissions in GitHub App settings.'
+            );
+          }
+          throw new Error(blobData.message || `Failed to stage blob for ${mod.filePath} (${blobRes.status}).`);
+        }
+        return {
+          path: mod.filePath,
+          mode: '100644',
+          type: 'blob',
+          sha: blobData.sha
+        };
+      })
+    );
+
+    // 3. Create new tree, commit, and fast-forward branch ref
+    const treeRes = await fetch(`${baseApi}/git/trees`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries })
+    });
+    const treeData = await treeRes.json().catch(() => ({}));
+    if (!treeRes.ok || !treeData?.sha) {
+      throw new Error(treeData.message || `Failed to create commit tree on GitHub (${treeRes.status}).`);
     }
 
-    const putRes = await fetch(contentsApiUrl, {
-      method: 'PUT',
+    const newCommitRes = await fetch(`${baseApi}/git/commits`, {
+      method: 'POST',
       headers,
       body: JSON.stringify({
         message,
-        content: Buffer.from(content, 'utf8').toString('base64'),
-        branch,
-        ...(existingSha ? { sha: existingSha } : {})
+        tree: treeData.sha,
+        parents: [parentCommitSha]
       })
     });
-
-    const putData = await putRes.json().catch(() => ({}));
-    if (!putRes.ok) {
-      if (putRes.status === 403 || putRes.status === 404) {
-        const msg = putData.message || '';
-        if (putRes.status === 403 || /resource not accessible/i.test(msg)) {
-          throw new Error(
-            'GitHub rejected this commit (403): Ensure your GitHub App has Repository permissions -> Contents set to "Read and write", then accept the updated permissions in GitHub App settings.'
-          );
-        }
-      }
-      throw new Error(putData.message || `Failed to commit to GitHub (${putRes.status}).`);
+    const newCommitData = await newCommitRes.json().catch(() => ({}));
+    if (!newCommitRes.ok || !newCommitData?.sha) {
+      throw new Error(newCommitData.message || `Failed to create commit object on GitHub (${newCommitRes.status}).`);
     }
 
+    const updateRefRes = await fetch(`${baseApi}/git/refs/heads/${encodedBranchRef}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ sha: newCommitData.sha })
+    });
+    const updateRefData = await updateRefRes.json().catch(() => ({}));
+    if (!updateRefRes.ok) {
+      throw new Error(updateRefData.message || `Failed to update branch "${branch}" on GitHub (${updateRefRes.status}).`);
+    }
+
+    invalidateRepoCache(parsed.owner, parsed.repoName);
     return {
       provider: 'github',
       branch,
-      filePath: cleanPath,
-      commitSha: putData.commit?.sha || '',
-      commitUrl: putData.commit?.html_url || putData.content?.html_url || `${repoUrl}/commit/${putData.commit?.sha || ''}`
+      filePath: cleanMods[0].filePath,
+      committedFiles: cleanMods.map((m) => m.filePath),
+      fileCount: cleanMods.length,
+      commitSha: newCommitData.sha,
+      commitUrl: newCommitData.html_url || `${repoUrl.replace(/\.git$/i, '')}/commit/${newCommitData.sha}`
     };
   }
 
@@ -744,7 +1050,11 @@ export async function commitFileToRepo({
         body: JSON.stringify({
           branch,
           commit_message: message,
-          actions: [{ action, file_path: cleanPath, content }]
+          actions: cleanMods.map((m) => ({
+            action,
+            file_path: m.filePath,
+            content: m.content
+          }))
         })
       });
 
@@ -771,7 +1081,9 @@ export async function commitFileToRepo({
     return {
       provider: 'gitlab',
       branch,
-      filePath: cleanPath,
+      filePath: cleanMods[0].filePath,
+      committedFiles: cleanMods.map((m) => m.filePath),
+      fileCount: cleanMods.length,
       commitSha: data.id || '',
       commitUrl: data.web_url || `${repoUrl}/-/commit/${data.id || ''}`
     };
@@ -788,7 +1100,9 @@ export async function commitFileToRepo({
       const form = new FormData();
       form.append('branch', branch);
       form.append('message', message);
-      form.append(cleanPath, new Blob([content], { type: 'text/plain' }), path.basename(cleanPath));
+      for (const mod of cleanMods) {
+        form.append(mod.filePath, new Blob([mod.content], { type: 'text/plain' }), path.basename(mod.filePath));
+      }
       return fetch(srcUrl, {
         method: 'POST',
         headers: { Authorization: `Bearer ${tok}` },
@@ -811,13 +1125,35 @@ export async function commitFileToRepo({
     return {
       provider: 'bitbucket',
       branch,
-      filePath: cleanPath,
+      filePath: cleanMods[0].filePath,
+      committedFiles: cleanMods.map((m) => m.filePath),
+      fileCount: cleanMods.length,
       commitSha: '',
       commitUrl: `${repoUrl}/commits/branch/${encodeURIComponent(branch)}`
     };
   }
 
   throw new Error(`Unsupported Git provider: ${parsed.provider}`);
+}
+
+/**
+ * Commit a single optimized/refactored file to the connected Git provider repository.
+ */
+export async function commitFileToRepo({
+  repoUrl,
+  userKey = 'default',
+  branch = 'main',
+  filePath,
+  content,
+  commitMessage
+}) {
+  return commitFilesToRepo({
+    repoUrl,
+    userKey,
+    branch,
+    fileModifications: [{ filePath, content }],
+    commitMessage
+  });
 }
 
 function summarizePrDescription(rawBody = '') {
@@ -843,31 +1179,33 @@ export async function fetchRepoPullRequests({ repoUrl, userKey = 'default', bran
   const pullRequests = [];
 
   if (parsed.provider === 'github') {
-    const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
-    let token = '';
-    if (conn?.installationId) {
-      try {
-        token = await getGitHubInstallationToken(conn.installationId);
-      } catch (err) {
-        console.warn('[repoFetcher] GitHub App token unavailable for PRs:', err.message);
+    const allRepoPrs = await withShortCache(`prs:${userKey}:${parsed.fullName}`, async () => {
+      const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
+      let token = '';
+      if (conn?.installationId) {
+        try {
+          token = await getGitHubInstallationToken(conn.installationId);
+        } catch (err) {
+          console.warn('[repoFetcher] GitHub App token unavailable for PRs:', err.message);
+        }
       }
-    }
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'AI-Technical-Debt-Inspector',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
-    };
+      if (!token) {
+        token = getGitHubPublicToken();
+      }
+      const headers = buildGitHubHeaders({ token });
 
-    const res = await fetch(
-      `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls?state=all&per_page=100`,
-      { headers }
-    );
-    const data = await res.json().catch(() => ([]));
-    if (!res.ok) {
-      throw new Error(data.message || `Failed to fetch GitHub pull requests (${res.status}).`);
-    }
-    for (const pr of Array.isArray(data) ? data : []) {
+      const { res } = await fetchWithPublicFallback(
+        `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls?state=all&per_page=100`,
+        headers
+      );
+      const data = await res.json().catch(() => ([]));
+      if (!res.ok) {
+        throw new Error(buildGitHubErrorMessage(res, data, 'Failed to fetch GitHub pull requests'));
+      }
+      return Array.isArray(data) ? data : [];
+    });
+
+    for (const pr of allRepoPrs) {
       const baseRef = pr.base?.ref || '';
       const headRef = pr.head?.ref || '';
       if (targetBranch && baseRef !== targetBranch && headRef !== targetBranch) continue;
@@ -983,8 +1321,10 @@ export async function fetchPullRequestDetailsAndFiles({
     htmlUrl: ''
   };
   const changedPaths = [];
+  const allChangedRawPaths = [];
   const patchByPath = new Map();
   const prFiles = [];
+  let commitMessages = [];
 
   if (parsed.provider === 'github') {
     const conn = getProviderConnection(userKey, 'github', { includeSecrets: true });
@@ -996,20 +1336,31 @@ export async function fetchPullRequestDetailsAndFiles({
         console.warn('[repoFetcher] GitHub App token unavailable for PR details:', err.message);
       }
     }
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'AI-Technical-Debt-Inspector',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
-    };
+    if (!token) {
+      token = getGitHubPublicToken();
+    }
+    const headers = buildGitHubHeaders({ token });
 
-    const [metaRes, filesRes] = await Promise.all([
-      fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls/${prNumber}`, { headers }),
-      fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls/${prNumber}/files?per_page=100`, { headers })
+    const [metaResult, filesResult, commitsResult] = await Promise.all([
+      fetchWithPublicFallback(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls/${prNumber}`, headers),
+      fetchWithPublicFallback(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls/${prNumber}/files?per_page=100`, headers),
+      fetchWithPublicFallback(`https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/pulls/${prNumber}/commits?per_page=15`, headers)
     ]);
+    const metaRes = metaResult.res;
+    const filesRes = filesResult.res;
+    const commitsRes = commitsResult.res;
+    const usedPublicFallback = metaResult.usedPublicFallback || filesResult.usedPublicFallback;
+
     const metaJson = await metaRes.json().catch(() => ({}));
     if (!metaRes.ok) {
-      throw new Error(metaJson.message || `Failed to read GitHub PR #${prNumber} (${metaRes.status}).`);
+      throw new Error(buildGitHubErrorMessage(metaRes, metaJson, `Failed to read GitHub PR #${prNumber}`));
+    }
+    const commitsJson = commitsRes.ok ? await commitsRes.json().catch(() => ([])) : [];
+    if (Array.isArray(commitsJson)) {
+      commitMessages = commitsJson
+        .map((c) => String(c?.commit?.message || '').split('\n')[0].trim())
+        .filter(Boolean)
+        .slice(0, 10);
     }
     prMeta = {
       number: String(metaJson.number || prNumber),
@@ -1019,12 +1370,19 @@ export async function fetchPullRequestDetailsAndFiles({
       baseBranch: metaJson.base?.ref || branch,
       headSha: metaJson.head?.sha || '',
       author: metaJson.user?.login || 'unknown',
-      htmlUrl: metaJson.html_url || ''
+      htmlUrl: metaJson.html_url || '',
+      commitMessages
     };
 
     const filesJson = await filesRes.json().catch(() => ([]));
-    const rawHeaders = { ...headers, Accept: 'application/vnd.github.raw+json' };
+    const rawHeaders = buildGitHubHeaders({ token, accept: 'application/vnd.github.raw+json' });
     const refForFiles = prMeta.headSha || prMeta.headBranch || branch;
+
+    for (const item of Array.isArray(filesJson) ? filesJson : []) {
+      if (item?.filename) {
+        allChangedRawPaths.push({ path: item.filename, status: item.status || 'modified' });
+      }
+    }
 
     const candidateEntries = (Array.isArray(filesJson) ? filesJson : [])
       .filter((f) => f.status !== 'removed' && isSourceCandidate(f.filename, 0))
@@ -1036,16 +1394,26 @@ export async function fetchPullRequestDetailsAndFiles({
     }
 
     const loadedPrFiles = await fetchInBatches(candidateEntries, async (item) => {
+      if (usedPublicFallback || !conn?.installationId) {
+        const rawFile = await fetchGitHubRawFile({
+          owner: parsed.owner,
+          repoName: parsed.repoName,
+          ref: refForFiles,
+          filePath: item.filename
+        });
+        if (rawFile) return { ...rawFile, isPrChanged: true };
+      }
+
       const encoded = encodeGitPathSegments(item.filename);
-      let fileRes = await fetch(
+      let { res: fileRes } = await fetchWithPublicFallback(
         `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/contents/${encoded}?ref=${encodeURIComponent(refForFiles)}`,
-        { headers: rawHeaders }
+        rawHeaders
       );
       if (!fileRes.ok && prMeta.baseBranch && refForFiles !== prMeta.baseBranch) {
-        fileRes = await fetch(
+        ({ res: fileRes } = await fetchWithPublicFallback(
           `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}/contents/${encoded}?ref=${encodeURIComponent(prMeta.baseBranch)}`,
-          { headers: rawHeaders }
-        );
+          rawHeaders
+        ));
       }
       if (!fileRes.ok) return null;
       const content = await fileRes.text();
@@ -1082,6 +1450,15 @@ export async function fetchPullRequestDetailsAndFiles({
       author: mrJson.author?.username || 'unknown',
       htmlUrl: mrJson.web_url || ''
     };
+    for (const item of Array.isArray(mrJson.changes) ? mrJson.changes : []) {
+      const p = item?.new_path || item?.old_path;
+      if (p) {
+        allChangedRawPaths.push({
+          path: p,
+          status: item.deleted_file ? 'removed' : item.new_file ? 'added' : 'modified'
+        });
+      }
+    }
     const changes = (Array.isArray(mrJson.changes) ? mrJson.changes : [])
       .filter((c) => !c.deleted_file && isSourceCandidate(c.new_path, 0))
       .slice(0, 20);
@@ -1128,6 +1505,10 @@ export async function fetchPullRequestDetailsAndFiles({
     const statUrl = `${metaUrl}/diffstat`;
     const statRes = await fetch(statUrl, { headers: buildHeaders(token) });
     const statJson = await statRes.json().catch(() => ({}));
+    for (const item of Array.isArray(statJson.values) ? statJson.values : []) {
+      const p = item?.new?.path || item?.old?.path;
+      if (p) allChangedRawPaths.push({ path: p, status: item.status || 'modified' });
+    }
     const diffItems = (Array.isArray(statJson.values) ? statJson.values : [])
       .filter((v) => v.status !== 'removed' && isSourceCandidate(v.new?.path, 0))
       .slice(0, 20);
@@ -1149,8 +1530,8 @@ export async function fetchPullRequestDetailsAndFiles({
     prFiles.push(...loadedPrFiles);
   }
 
-  // Also fetch repository sibling files for cross-module contract mapping
-  let repoFetched;
+  // Fetch sibling repo files strictly as read-only contract context (Stage 2 caller mapping)
+  let repoFetched = { fullName: parsed.fullName, branch: branch || prMeta.baseBranch || 'main', files: [] };
   try {
     repoFetched = await fetchRepoSourceFiles({
       repoUrl,
@@ -1160,30 +1541,43 @@ export async function fetchPullRequestDetailsAndFiles({
       rootDir
     });
   } catch {
-    repoFetched = await fetchRepoSourceFiles({
-      repoUrl,
-      branch: prMeta.baseBranch || branch || 'main',
-      userKey,
-      maxFiles: 35,
-      rootDir
-    });
+    try {
+      repoFetched = await fetchRepoSourceFiles({
+        repoUrl,
+        branch: prMeta.baseBranch || branch || 'main',
+        userKey,
+        maxFiles: 35,
+        rootDir
+      });
+    } catch {
+      // Proceed with PR files alone if sibling context fetch is unavailable (e.g. cross-fork PR)
+    }
   }
 
-  const byPath = new Map();
+  const contextByPath = new Map();
   for (const rf of repoFetched.files || []) {
-    byPath.set(rf.path, { ...rf, isPrChanged: changedPaths.includes(rf.path) });
+    contextByPath.set(rf.path, { ...rf, isPrChanged: changedPaths.includes(rf.path) });
   }
+  const prFilesOnly = [];
   for (const pf of prFiles) {
-    byPath.set(pf.path, pf);
+    if (!pf?.path) continue;
+    const prEntry = { ...pf, isPrChanged: true };
+    contextByPath.set(pf.path, prEntry);
+    prFilesOnly.push(prEntry);
   }
 
   return {
-    pr: prMeta,
+    pr: {
+      ...prMeta,
+      allChangedRawPaths,
+      changedFilesTotalCount: allChangedRawPaths.length
+    },
     changedFilePaths: changedPaths,
     patchByPath,
     fetched: {
       ...repoFetched,
-      files: Array.from(byPath.values())
+      files: prFilesOnly,
+      contextFiles: Array.from(contextByPath.values())
     }
   };
 }
@@ -1294,6 +1688,7 @@ export async function createRepoPullRequest({
       throw new Error(prData.errors?.[0]?.message || prData.message || `Failed to create Pull Request on GitHub (${prRes.status}).`);
     }
 
+    invalidateRepoCache(parsed.owner, parsed.repoName);
     return {
       provider: 'github',
       prNumber: String(prData.number || ''),

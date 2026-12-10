@@ -16,7 +16,7 @@ export const SECRET_PATTERNS = {
 // [regex, severity, title, suggestion]
 export const RISKY_PATTERNS = [
   [/\beval\(/, "high", "Use of eval()", "Avoid eval; use ast.literal_eval or explicit parsing."],
-  [/\bexec\(/, "high", "Use of exec()", "Avoid executing dynamic code."],
+  [/(?<![.\w])exec\(/, "high", "Use of exec()", "Avoid executing dynamic code."],
   [/shell\s*=\s*True/, "high", "subprocess with shell=True", "Pass an argument list and drop shell=True."],
   [/pickle\.loads?\(/, "high", "Unsafe deserialization (pickle)", "Use JSON or a safe format for untrusted data."],
   [/yaml\.load\((?!.*Loader)/, "medium", "yaml.load without safe Loader", "Use yaml.safe_load."],

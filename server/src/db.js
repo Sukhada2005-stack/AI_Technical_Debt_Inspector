@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -123,6 +124,45 @@ try {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(user_key, provider, provider_repo_id, branch, pr_number)
+    );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS review_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      review_type TEXT NOT NULL,
+      user_key TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      provider_repo_id TEXT NOT NULL,
+      repo_full_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      pr_number TEXT DEFAULT '',
+      summary_metrics_json TEXT NOT NULL,
+      effort_json TEXT DEFAULT '{}',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS public_repositories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_key TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      repo_key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      owner TEXT DEFAULT '',
+      url TEXT NOT NULL,
+      clone_url TEXT DEFAULT '',
+      description TEXT DEFAULT '',
+      language TEXT DEFAULT 'Unknown',
+      default_branch TEXT DEFAULT 'main',
+      branches_json TEXT DEFAULT '["main"]',
+      has_review INTEGER DEFAULT 0,
+      last_reviewed_at TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_key, provider, repo_key)
     );
   `);
 
@@ -378,6 +418,8 @@ const providerJsonPath = path.join(dataDir, 'provider_connections.json');
 const reposJsonPath = path.join(dataDir, 'connected_repositories.json');
 const reviewsJsonPath = path.join(dataDir, 'repository_reviews.json');
 const prReviewsJsonPath = path.join(dataDir, 'pull_request_reviews.json');
+const reviewHistoryJsonPath = path.join(dataDir, 'review_history.json');
+const publicReposJsonPath = path.join(dataDir, 'public_repositories.json');
 
 function loadJsonFile(filePath) {
   if (!fs.existsSync(filePath)) return [];
@@ -827,6 +869,132 @@ export function updateRepositoryBranches({ userKey = 'default', provider = 'gith
   return normalizedBranches;
 }
 
+function recordReviewSnapshot({
+  reviewType,
+  userKey,
+  provider,
+  repoId,
+  repoFullName,
+  branch,
+  prNumber = '',
+  summaryMetrics,
+  effortEstimate
+}) {
+  if (!summaryMetrics?.current) return null;
+  const now = new Date().toISOString();
+  const metricsStr = JSON.stringify(summaryMetrics.current);
+  const effortStr = JSON.stringify(effortEstimate || {});
+
+  if (useSqlite && db) {
+    const prevRow = db
+      .prepare(
+        'SELECT summary_metrics_json, created_at FROM review_history WHERE review_type = ? AND user_key = ? AND provider = ? AND provider_repo_id = ? AND branch = ? AND pr_number = ? ORDER BY id DESC LIMIT 1'
+      )
+      .get(reviewType, userKey, provider, repoId, branch, String(prNumber || ''));
+
+    db.prepare(`
+      INSERT INTO review_history (
+        review_type, user_key, provider, provider_repo_id, repo_full_name, branch, pr_number, summary_metrics_json, effort_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(reviewType, userKey, provider, repoId, repoFullName, branch, String(prNumber || ''), metricsStr, effortStr, now);
+
+    if (prevRow?.summary_metrics_json) {
+      try {
+        return JSON.parse(prevRow.summary_metrics_json);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const all = loadJsonFile(reviewHistoryJsonPath);
+  const matching = all.filter(
+    (h) =>
+      h.review_type === reviewType &&
+      h.user_key === userKey &&
+      h.provider === provider &&
+      String(h.provider_repo_id) === repoId &&
+      h.branch === branch &&
+      String(h.pr_number || '') === String(prNumber || '')
+  );
+  const prev = matching.length ? matching[matching.length - 1] : null;
+  all.push({
+    id: Date.now(),
+    review_type: reviewType,
+    user_key: userKey,
+    provider,
+    provider_repo_id: repoId,
+    repo_full_name: repoFullName,
+    branch,
+    pr_number: String(prNumber || ''),
+    summary_metrics_json: metricsStr,
+    effort_json: effortStr,
+    created_at: now
+  });
+  saveJsonFile(reviewHistoryJsonPath, all);
+  if (prev?.summary_metrics_json) {
+    try {
+      return JSON.parse(prev.summary_metrics_json);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function getReviewHistory({
+  reviewType = 'branch',
+  userKey = 'default',
+  provider = 'github',
+  repoId = '',
+  branch = 'main',
+  prNumber = ''
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '');
+  const cleanBranch = String(branch || 'main').trim() || 'main';
+  const cleanPr = String(prNumber || '');
+
+  if (useSqlite && db) {
+    const rows = db
+      .prepare(
+        'SELECT * FROM review_history WHERE review_type = ? AND user_key = ? AND provider = ? AND provider_repo_id = ? AND branch = ? AND pr_number = ? ORDER BY id DESC LIMIT 20'
+      )
+      .all(reviewType, cleanKey, cleanProvider, cleanRepoId, cleanBranch, cleanPr);
+    return rows.map((r) => ({
+      id: r.id,
+      branch: r.branch,
+      prNumber: r.pr_number,
+      metrics: JSON.parse(r.summary_metrics_json || '{}'),
+      effort: JSON.parse(r.effort_json || '{}'),
+      createdAt: r.created_at
+    }));
+  }
+
+  return loadJsonFile(reviewHistoryJsonPath)
+    .filter(
+      (h) =>
+        h.review_type === reviewType &&
+        h.user_key === cleanKey &&
+        h.provider === cleanProvider &&
+        String(h.provider_repo_id) === cleanRepoId &&
+        h.branch === cleanBranch &&
+        String(h.pr_number || '') === cleanPr
+    )
+    .reverse()
+    .slice(0, 20)
+    .map((r) => ({
+      id: r.id,
+      branch: r.branch,
+      prNumber: r.pr_number,
+      metrics: JSON.parse(r.summary_metrics_json || '{}'),
+      effort: JSON.parse(r.effort_json || '{}'),
+      createdAt: r.created_at
+    }));
+}
+
 export function saveRepositoryReview({
   userKey = 'default',
   provider = 'github',
@@ -834,14 +1002,39 @@ export function saveRepositoryReview({
   repoFullName = '',
   branch = 'main',
   status = 'completed',
-  report
+  report,
+  recordHistory = true
 }) {
   const cleanKey = (userKey || 'default').trim();
   const cleanProvider = (provider || 'github').trim().toLowerCase();
   const cleanRepoId = String(repoId || repoFullName || 'unknown');
   const cleanBranch = String(branch || 'main').trim() || 'main';
   const now = new Date().toISOString();
-  const serialized = JSON.stringify(report || {});
+
+  let nextReport = report || {};
+  if (recordHistory && nextReport?.summaryMetrics?.current) {
+    const prevSnapshot = recordReviewSnapshot({
+      reviewType: 'branch',
+      userKey: cleanKey,
+      provider: cleanProvider,
+      repoId: cleanRepoId,
+      repoFullName,
+      branch: cleanBranch,
+      summaryMetrics: nextReport.summaryMetrics,
+      effortEstimate: nextReport.effortEstimate
+    });
+    if (prevSnapshot) {
+      nextReport = {
+        ...nextReport,
+        summaryMetrics: {
+          ...nextReport.summaryMetrics,
+          previous: prevSnapshot,
+          hasHistoricalRun: true
+        }
+      };
+    }
+  }
+  const serialized = JSON.stringify(nextReport);
 
   if (useSqlite && db) {
     db.prepare(`
@@ -854,6 +1047,14 @@ export function saveRepositoryReview({
         report_json = excluded.report_json,
         updated_at = excluded.updated_at
     `).run(cleanKey, cleanProvider, cleanRepoId, repoFullName, cleanBranch, status, serialized, now, now);
+
+    markPublicRepositoryReviewed({
+      userKey: cleanKey,
+      provider: cleanProvider,
+      repoId: cleanRepoId,
+      repoFullName,
+      reviewedAt: now
+    });
 
     return getRepositoryReview({ userKey: cleanKey, provider: cleanProvider, repoId: cleanRepoId, branch: cleanBranch });
   }
@@ -876,6 +1077,13 @@ export function saveRepositoryReview({
   };
   filtered.push(record);
   saveJsonFile(reviewsJsonPath, filtered);
+  markPublicRepositoryReviewed({
+    userKey: cleanKey,
+    provider: cleanProvider,
+    repoId: cleanRepoId,
+    repoFullName,
+    reviewedAt: now
+  });
   return {
     id: record.id,
     userKey: cleanKey,
@@ -945,7 +1153,8 @@ export function savePullRequestReview({
   prNumber,
   prTitle = '',
   status = 'completed',
-  report
+  report,
+  recordHistory = true
 }) {
   const cleanKey = (userKey || 'default').trim();
   const cleanProvider = (provider || 'github').trim().toLowerCase();
@@ -953,7 +1162,32 @@ export function savePullRequestReview({
   const cleanBranch = String(branch || 'main').trim() || 'main';
   const cleanPr = String(prNumber || '');
   const now = new Date().toISOString();
-  const serialized = JSON.stringify(report || {});
+
+  let nextReport = report || {};
+  if (recordHistory && nextReport?.summaryMetrics?.current) {
+    const prevSnapshot = recordReviewSnapshot({
+      reviewType: 'pr',
+      userKey: cleanKey,
+      provider: cleanProvider,
+      repoId: cleanRepoId,
+      repoFullName,
+      branch: cleanBranch,
+      prNumber: cleanPr,
+      summaryMetrics: nextReport.summaryMetrics,
+      effortEstimate: nextReport.effortEstimate
+    });
+    if (prevSnapshot) {
+      nextReport = {
+        ...nextReport,
+        summaryMetrics: {
+          ...nextReport.summaryMetrics,
+          previous: prevSnapshot,
+          hasHistoricalRun: true
+        }
+      };
+    }
+  }
+  const serialized = JSON.stringify(nextReport);
 
   if (useSqlite && db) {
     db.prepare(`
@@ -967,6 +1201,14 @@ export function savePullRequestReview({
         report_json = excluded.report_json,
         updated_at = excluded.updated_at
     `).run(cleanKey, cleanProvider, cleanRepoId, repoFullName, cleanBranch, cleanPr, prTitle, status, serialized, now, now);
+
+    markPublicRepositoryReviewed({
+      userKey: cleanKey,
+      provider: cleanProvider,
+      repoId: cleanRepoId,
+      repoFullName,
+      reviewedAt: now
+    });
 
     return getPullRequestReview({ userKey: cleanKey, provider: cleanProvider, repoId: cleanRepoId, branch: cleanBranch, prNumber: cleanPr });
   }
@@ -998,6 +1240,13 @@ export function savePullRequestReview({
   };
   filtered.push(record);
   saveJsonFile(prReviewsJsonPath, filtered);
+  markPublicRepositoryReviewed({
+    userKey: cleanKey,
+    provider: cleanProvider,
+    repoId: cleanRepoId,
+    repoFullName,
+    reviewedAt: now
+  });
   return {
     id: record.id,
     userKey: cleanKey,
@@ -1073,4 +1322,426 @@ export function getPullRequestReview({
     report: parsedReport,
     updatedAt: row.updated_at
   };
+}
+
+export function getRepositoryReviewsForRepo({ userKey = 'default', provider = 'github', repoId = '', repoFullName = '' }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '');
+
+  let rows = [];
+  if (useSqlite && db) {
+    rows = db
+      .prepare(
+        "SELECT * FROM repository_reviews WHERE user_key = ? AND provider = ? AND (provider_repo_id = ? OR (? != '' AND repo_full_name = ?)) ORDER BY updated_at DESC"
+      )
+      .all(cleanKey, cleanProvider, cleanRepoId, repoFullName, repoFullName);
+  } else {
+    rows = loadJsonFile(reviewsJsonPath).filter(
+      (r) =>
+        r.user_key === cleanKey &&
+        r.provider === cleanProvider &&
+        (String(r.provider_repo_id) === cleanRepoId || (repoFullName && r.repo_full_name === repoFullName))
+    );
+  }
+
+  return rows.map((row) => {
+    let parsedReport = null;
+    try {
+      parsedReport = JSON.parse(row.report_json || '{}');
+    } catch {
+      parsedReport = null;
+    }
+    return {
+      id: row.id,
+      branch: row.branch,
+      status: row.status,
+      report: parsedReport,
+      updatedAt: row.updated_at
+    };
+  });
+}
+
+export function getPullRequestReviewsForRepo({ userKey = 'default', provider = 'github', repoId = '', repoFullName = '' }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '');
+
+  let rows = [];
+  if (useSqlite && db) {
+    rows = db
+      .prepare(
+        "SELECT * FROM pull_request_reviews WHERE user_key = ? AND provider = ? AND (provider_repo_id = ? OR (? != '' AND repo_full_name = ?)) ORDER BY updated_at DESC"
+      )
+      .all(cleanKey, cleanProvider, cleanRepoId, repoFullName, repoFullName);
+  } else {
+    rows = loadJsonFile(prReviewsJsonPath).filter(
+      (r) =>
+        r.user_key === cleanKey &&
+        r.provider === cleanProvider &&
+        (String(r.provider_repo_id) === cleanRepoId || (repoFullName && r.repo_full_name === repoFullName))
+    );
+  }
+
+  return rows.map((row) => {
+    let parsedReport = null;
+    try {
+      parsedReport = JSON.parse(row.report_json || '{}');
+    } catch {
+      parsedReport = null;
+    }
+    return {
+      id: row.id,
+      branch: row.branch,
+      prNumber: String(row.pr_number),
+      prTitle: row.pr_title,
+      status: row.status,
+      report: parsedReport,
+      updatedAt: row.updated_at
+    };
+  });
+}
+
+// ==========================================
+// External Public Repositories & Review Archives
+// ==========================================
+
+export function buildPublicRepoKey(provider = 'github', fullName = '') {
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${cleanProvider}:${String(fullName || '').trim().toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `pub_${cleanProvider}_${hash}`;
+}
+
+function formatPublicRepoRow(row, reviewStats = null) {
+  if (!row) return null;
+  let branches = ['main'];
+  try {
+    branches = JSON.parse(row.branches_json || '["main"]');
+  } catch {
+    branches = [row.default_branch || 'main'];
+  }
+  const defaultBranch = row.default_branch || 'main';
+  return {
+    id: String(row.repo_key),
+    repoKey: String(row.repo_key),
+    dbId: row.id,
+    provider: row.provider,
+    name: row.name,
+    fullName: row.full_name,
+    owner: row.owner || '',
+    url: row.url,
+    cloneUrl: row.clone_url || '',
+    description: row.description || 'No repository description provided.',
+    isPrivate: false,
+    isPublicArchive: true,
+    language: row.language || 'Unknown',
+    defaultBranch,
+    branches: branches.length ? branches : [defaultBranch],
+    selectedBranch: reviewStats?.latestBranch || defaultBranch,
+    hasReview: Boolean(row.has_review || reviewStats?.totalReviews > 0),
+    lastReviewedAt: row.last_reviewed_at || reviewStats?.latestUpdatedAt || row.updated_at || '',
+    branchReviewsCount: reviewStats?.branchReviewsCount ?? 0,
+    prReviewsCount: reviewStats?.prReviewsCount ?? 0,
+    latestHealthScore: reviewStats?.latestHealthScore ?? null,
+    latestTotalIssues: reviewStats?.latestTotalIssues ?? null,
+    latestBranch: reviewStats?.latestBranch || defaultBranch,
+    updatedAt: row.updated_at
+  };
+}
+
+export function markPublicRepositoryReviewed({
+  userKey = 'default',
+  provider = 'github',
+  repoId = '',
+  repoFullName = '',
+  reviewedAt = new Date().toISOString()
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '').trim();
+  const cleanFullName = String(repoFullName || '').trim();
+
+  if (useSqlite && db) {
+    db.prepare(`
+      UPDATE public_repositories
+      SET has_review = 1, last_reviewed_at = ?, updated_at = ?
+      WHERE user_key = ? AND provider = ? AND (repo_key = ? OR (? != '' AND LOWER(full_name) = LOWER(?)))
+    `).run(reviewedAt, reviewedAt, cleanKey, cleanProvider, cleanRepoId, cleanFullName, cleanFullName);
+    return;
+  }
+
+  const rows = loadJsonFile(publicReposJsonPath);
+  let changed = false;
+  const next = rows.map((r) => {
+    if (
+      r.user_key === cleanKey &&
+      r.provider === cleanProvider &&
+      (String(r.repo_key) === cleanRepoId ||
+        (cleanFullName && String(r.full_name || '').toLowerCase() === cleanFullName.toLowerCase()))
+    ) {
+      changed = true;
+      return { ...r, has_review: 1, last_reviewed_at: reviewedAt, updated_at: reviewedAt };
+    }
+    return r;
+  });
+  if (changed) saveJsonFile(publicReposJsonPath, next);
+}
+
+export function savePublicRepository({
+  userKey = 'default',
+  provider = 'github',
+  name,
+  fullName,
+  owner = '',
+  url,
+  cloneUrl = '',
+  description = '',
+  language = 'Unknown',
+  defaultBranch = 'main',
+  branches = ['main']
+}) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const repoKey = buildPublicRepoKey(cleanProvider, fullName);
+  const now = new Date().toISOString();
+  const normalizedBranches = Array.from(
+    new Set((Array.isArray(branches) && branches.length ? branches : [defaultBranch || 'main']).filter(Boolean))
+  );
+
+  if (useSqlite && db) {
+    db.prepare(`
+      INSERT INTO public_repositories (
+        user_key, provider, repo_key, name, full_name, owner, url, clone_url, description,
+        language, default_branch, branches_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_key, provider, repo_key) DO UPDATE SET
+        name = excluded.name,
+        full_name = excluded.full_name,
+        owner = excluded.owner,
+        url = excluded.url,
+        clone_url = excluded.clone_url,
+        description = excluded.description,
+        language = excluded.language,
+        default_branch = excluded.default_branch,
+        branches_json = excluded.branches_json,
+        updated_at = excluded.updated_at
+    `).run(
+      cleanKey,
+      cleanProvider,
+      repoKey,
+      name || fullName || '',
+      fullName || '',
+      owner || '',
+      url || '',
+      cloneUrl || '',
+      description || 'No repository description provided.',
+      language || 'Unknown',
+      defaultBranch || 'main',
+      JSON.stringify(normalizedBranches),
+      now,
+      now
+    );
+
+    const savedRow = db
+      .prepare('SELECT * FROM public_repositories WHERE user_key = ? AND provider = ? AND repo_key = ?')
+      .get(cleanKey, cleanProvider, repoKey);
+    return formatPublicRepoRow(savedRow);
+  }
+
+  const all = loadJsonFile(publicReposJsonPath);
+  const existing = all.find(
+    (r) => r.user_key === cleanKey && r.provider === cleanProvider && String(r.repo_key) === repoKey
+  );
+  const record = {
+    id: existing?.id || Date.now(),
+    user_key: cleanKey,
+    provider: cleanProvider,
+    repo_key: repoKey,
+    name: name || fullName || '',
+    full_name: fullName || '',
+    owner: owner || '',
+    url: url || '',
+    clone_url: cloneUrl || '',
+    description: description || 'No repository description provided.',
+    language: language || 'Unknown',
+    default_branch: defaultBranch || 'main',
+    branches_json: JSON.stringify(normalizedBranches),
+    has_review: existing?.has_review || 0,
+    last_reviewed_at: existing?.last_reviewed_at || '',
+    created_at: existing?.created_at || now,
+    updated_at: now
+  };
+  const next = all.filter(
+    (r) => !(r.user_key === cleanKey && r.provider === cleanProvider && String(r.repo_key) === repoKey)
+  );
+  next.push(record);
+  saveJsonFile(publicReposJsonPath, next);
+  return formatPublicRepoRow(record);
+}
+
+export function getPublicRepositoryByKey(userKey = 'default', repoKey = '') {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanRepoKey = String(repoKey || '').trim();
+  if (!cleanRepoKey) return null;
+
+  if (useSqlite && db) {
+    const row = db
+      .prepare('SELECT * FROM public_repositories WHERE user_key = ? AND repo_key = ?')
+      .get(cleanKey, cleanRepoKey);
+    return formatPublicRepoRow(row);
+  }
+
+  const row = loadJsonFile(publicReposJsonPath).find(
+    (r) => r.user_key === cleanKey && String(r.repo_key) === cleanRepoKey
+  );
+  return formatPublicRepoRow(row);
+}
+
+export function updatePublicRepositoryBranches({ userKey = 'default', provider = 'github', repoId, branches = [] }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanProvider = (provider || 'github').trim().toLowerCase();
+  const cleanRepoId = String(repoId || '').trim();
+  const normalizedBranches = Array.from(
+    new Set((Array.isArray(branches) ? branches : []).map((b) => String(b || '').trim()).filter(Boolean))
+  );
+  if (!cleanRepoId || normalizedBranches.length === 0) return [];
+  const now = new Date().toISOString();
+
+  if (useSqlite && db) {
+    db.prepare(`
+      UPDATE public_repositories
+      SET branches_json = ?, updated_at = ?
+      WHERE user_key = ? AND provider = ? AND repo_key = ?
+    `).run(JSON.stringify(normalizedBranches), now, cleanKey, cleanProvider, cleanRepoId);
+    return normalizedBranches;
+  }
+
+  const all = loadJsonFile(publicReposJsonPath);
+  const idx = all.findIndex(
+    (r) => r.user_key === cleanKey && r.provider === cleanProvider && String(r.repo_key) === cleanRepoId
+  );
+  if (idx !== -1) {
+    all[idx] = { ...all[idx], branches_json: JSON.stringify(normalizedBranches), updated_at: now };
+    saveJsonFile(publicReposJsonPath, all);
+  }
+  return normalizedBranches;
+}
+
+export function getArchivedPublicRepositories(userKey = 'default') {
+  const cleanKey = (userKey || 'default').trim();
+  let publicRows = [];
+  let branchReviewRows = [];
+  let prReviewRows = [];
+
+  if (useSqlite && db) {
+    publicRows = db
+      .prepare('SELECT * FROM public_repositories WHERE user_key = ? ORDER BY COALESCE(NULLIF(last_reviewed_at, \'\'), updated_at) DESC')
+      .all(cleanKey);
+    branchReviewRows = db
+      .prepare('SELECT provider, provider_repo_id, repo_full_name, branch, report_json, updated_at FROM repository_reviews WHERE user_key = ?')
+      .all(cleanKey);
+    prReviewRows = db
+      .prepare('SELECT provider, provider_repo_id, repo_full_name, branch, pr_number, report_json, updated_at FROM pull_request_reviews WHERE user_key = ?')
+      .all(cleanKey);
+  } else {
+    publicRows = loadJsonFile(publicReposJsonPath)
+      .filter((r) => r.user_key === cleanKey)
+      .sort((a, b) => String(b.last_reviewed_at || b.updated_at || '').localeCompare(String(a.last_reviewed_at || a.updated_at || '')));
+    branchReviewRows = loadJsonFile(reviewsJsonPath).filter((r) => r.user_key === cleanKey);
+    prReviewRows = loadJsonFile(prReviewsJsonPath).filter((r) => r.user_key === cleanKey);
+  }
+
+  const archived = [];
+  for (const row of publicRows) {
+    const matchReview = (rev) =>
+      rev.provider === row.provider &&
+      (String(rev.provider_repo_id) === String(row.repo_key) ||
+        (row.full_name && String(rev.repo_full_name || '').toLowerCase() === row.full_name.toLowerCase()));
+
+    const matchingBranchReviews = branchReviewRows.filter(matchReview);
+    const matchingPrReviews = prReviewRows.filter(matchReview);
+    const totalReviews = matchingBranchReviews.length + matchingPrReviews.length;
+
+    // Show only public repositories that have at least one saved review (or marked reviewed)
+    if (!row.has_review && totalReviews === 0) continue;
+
+    const allCombined = [...matchingBranchReviews, ...matchingPrReviews].sort((a, b) =>
+      String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
+    );
+    const latestRev = allCombined[0] || null;
+    let parsedReport = null;
+    if (latestRev?.report_json) {
+      try {
+        parsedReport = JSON.parse(latestRev.report_json);
+      } catch {
+        parsedReport = null;
+      }
+    }
+
+    archived.push(
+      formatPublicRepoRow(row, {
+        totalReviews,
+        branchReviewsCount: matchingBranchReviews.length,
+        prReviewsCount: matchingPrReviews.length,
+        latestBranch: latestRev?.branch || row.default_branch || 'main',
+        latestUpdatedAt: latestRev?.updated_at || row.last_reviewed_at || row.updated_at,
+        latestHealthScore: parsedReport?.effortEstimate?.healthScore ?? null,
+        latestTotalIssues: parsedReport?.effortEstimate?.totalIssues ?? null
+      })
+    );
+  }
+
+  return archived;
+}
+
+export function deletePublicRepositoryAndReviews({ userKey = 'default', repoId = '' }) {
+  const cleanKey = (userKey || 'default').trim();
+  const cleanRepoId = String(repoId || '').trim();
+  if (!cleanRepoId) return false;
+
+  if (useSqlite && db) {
+    const row = db
+      .prepare('SELECT * FROM public_repositories WHERE user_key = ? AND repo_key = ?')
+      .get(cleanKey, cleanRepoId);
+
+    const provider = row?.provider || '';
+    const fullName = row?.full_name || '';
+
+    db.prepare('DELETE FROM public_repositories WHERE user_key = ? AND repo_key = ?').run(cleanKey, cleanRepoId);
+    db.prepare(
+      "DELETE FROM repository_reviews WHERE user_key = ? AND (provider_repo_id = ? OR (? != '' AND provider = ? AND LOWER(repo_full_name) = LOWER(?)))"
+    ).run(cleanKey, cleanRepoId, fullName, provider, fullName);
+    db.prepare(
+      "DELETE FROM pull_request_reviews WHERE user_key = ? AND (provider_repo_id = ? OR (? != '' AND provider = ? AND LOWER(repo_full_name) = LOWER(?)))"
+    ).run(cleanKey, cleanRepoId, fullName, provider, fullName);
+    db.prepare(
+      "DELETE FROM review_history WHERE user_key = ? AND (provider_repo_id = ? OR (? != '' AND provider = ? AND LOWER(repo_full_name) = LOWER(?)))"
+    ).run(cleanKey, cleanRepoId, fullName, provider, fullName);
+
+    return Boolean(row);
+  }
+
+  const allPublic = loadJsonFile(publicReposJsonPath);
+  const target = allPublic.find((r) => r.user_key === cleanKey && String(r.repo_key) === cleanRepoId);
+  const fullNameLower = String(target?.full_name || '').toLowerCase();
+  const targetProvider = target?.provider || '';
+
+  const isTargetReview = (rev) =>
+    rev.user_key === cleanKey &&
+    (String(rev.provider_repo_id) === cleanRepoId ||
+      (fullNameLower && rev.provider === targetProvider && String(rev.repo_full_name || '').toLowerCase() === fullNameLower));
+
+  saveJsonFile(
+    publicReposJsonPath,
+    allPublic.filter((r) => !(r.user_key === cleanKey && String(r.repo_key) === cleanRepoId))
+  );
+  saveJsonFile(reviewsJsonPath, loadJsonFile(reviewsJsonPath).filter((r) => !isTargetReview(r)));
+  saveJsonFile(prReviewsJsonPath, loadJsonFile(prReviewsJsonPath).filter((r) => !isTargetReview(r)));
+  saveJsonFile(reviewHistoryJsonPath, loadJsonFile(reviewHistoryJsonPath).filter((r) => !isTargetReview(r)));
+
+  return Boolean(target);
 }
